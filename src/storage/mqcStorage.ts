@@ -170,6 +170,7 @@ function normalizeCertificate(raw: Partial<CertificateRecord>): CertificateRecor
     driveFolderId: raw.driveFolderId,
     driveFolderUrl: raw.driveFolderUrl,
     driveUploadedFiles: Array.isArray(raw.driveUploadedFiles) ? raw.driveUploadedFiles : undefined,
+    source: raw.source === 'sheet' ? 'sheet' : 'local',
     createdAt: raw.createdAt || new Date().toISOString(),
     updatedAt: raw.updatedAt || new Date().toISOString(),
   };
@@ -240,7 +241,31 @@ export function loadDatabase(): MqcDatabase {
 }
 
 export function saveDatabase(db: MqcDatabase): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+  } catch {
+    // Fallback if large base64 pas foto exceeds browser localStorage quota (~5MB):
+    // strip embedded photoDataUrl from older records so certificate data is never lost
+    try {
+      const compactDb: MqcDatabase = {
+        ...db,
+        certificates: db.certificates.map((cert, idx) =>
+          idx === 0 ? cert : { ...cert, photoDataUrl: '' }
+        ),
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(compactDb));
+    } catch {
+      try {
+        const minimalDb: MqcDatabase = {
+          ...db,
+          certificates: db.certificates.map((cert) => ({ ...cert, photoDataUrl: '' })),
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(minimalDb));
+      } catch {
+        // Storage unavailable
+      }
+    }
+  }
 }
 
 export function exportDatabaseJson(db: MqcDatabase): void {

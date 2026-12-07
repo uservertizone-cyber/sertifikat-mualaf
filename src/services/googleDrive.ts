@@ -57,6 +57,23 @@ export function getDriveAuthState(): {
   };
 }
 
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const FIREBASE_AUTH_DOMAINS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
+
+export class UnauthorizedDomainError extends Error {
+  readonly hostname: string;
+  readonly consoleUrl: string;
+
+  constructor(hostname: string, consoleUrl: string = FIREBASE_AUTH_DOMAINS_URL) {
+    super(
+      `Domain "${hostname}" belum didaftarkan di Firebase Authorized Domains. Tambahkan domain tersebut di Firebase Console atau gunakan Mode Apps Script Web App.`
+    );
+    this.name = 'UnauthorizedDomainError';
+    this.hostname = hostname;
+    this.consoleUrl = consoleUrl;
+  }
+}
+
 export async function signInWithGoogleDrive(): Promise<{
   user: User;
   accessToken: string;
@@ -67,7 +84,27 @@ export async function signInWithGoogleDrive(): Promise<{
   }
   provider.setCustomParameters({ prompt: 'select_account' });
 
-  const result = await signInWithPopup(auth, provider);
+  let result;
+  try {
+    result = await signInWithPopup(auth, provider);
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code ?? '';
+    const rawMsg = err instanceof Error ? err.message : '';
+    if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'domain-anda';
+      throw new UnauthorizedDomainError(host, FIREBASE_AUTH_DOMAINS_URL);
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'Popup login Google diblokir browser. Izinkan popup untuk situs ini lalu coba lagi.'
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Jendela login Google ditutup sebelum selesai.');
+    }
+    throw err;
+  }
+
   const credential = GoogleAuthProvider.credentialFromResult(result);
   const token = credential?.accessToken;
 

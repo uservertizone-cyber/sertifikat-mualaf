@@ -19,6 +19,7 @@ import {
   Printer,
   RotateCcw,
   Search,
+  Table2,
   Trash2,
   Upload,
   X,
@@ -32,6 +33,7 @@ import {
 import { CertificatePreview } from './CertificatePreview';
 
 type SortOption =
+  | 'input_newest'
   | 'newest'
   | 'oldest'
   | 'name_asc'
@@ -56,6 +58,7 @@ interface ArchiveViewProps {
   onExportJson: () => void;
   onImportJson: (jsonText: string) => void;
   onOpenSheetsModal: () => void;
+  onSyncRecordsToSheets?: (records: CertificateRecord[]) => void;
   onGoToGenerator: () => void;
   onNotifyAdminWhatsApp: (cert: CertificateRecord) => void;
   downloadingId: string | null;
@@ -77,6 +80,12 @@ function getComparableDateScore(cert: CertificateRecord): number {
   return Number.isNaN(created) ? 0 : created;
 }
 
+function getInputTimestampScore(cert: CertificateRecord): number {
+  const created = Date.parse(cert.createdAt || '');
+  if (!Number.isNaN(created)) return created;
+  return getComparableDateScore(cert);
+}
+
 export const ArchiveView: React.FC<ArchiveViewProps> = ({
   portalSession,
   certificates,
@@ -89,6 +98,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
   onExportJson,
   onImportJson,
   onOpenSheetsModal,
+  onSyncRecordsToSheets,
   onGoToGenerator,
   onNotifyAdminWhatsApp,
   downloadingId,
@@ -96,7 +106,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
   const isPusat = portalSession.role === 'pusat';
   const [searchQuery, setSearchQuery] = useState('');
   const [regionalFilter, setRegionalFilter] = useState<string>('ALL');
-  const [sortBy, setSortBy] = useState<SortOption>('newest');
+  const [sortBy, setSortBy] = useState<SortOption>('input_newest');
   const [yearFilter, setYearFilter] = useState<string>('ALL');
   const [genderFilter, setGenderFilter] = useState<GenderFilter>('ALL');
   const [nationalityFilter, setNationalityFilter] = useState<NationalityFilter>('ALL');
@@ -206,10 +216,18 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
           const diff = getComparableDateScore(a) - getComparableDateScore(b);
           return diff !== 0 ? diff : getNumericRegOrder(a) - getNumericRegOrder(b);
         }
-        case 'newest':
-        default: {
+        case 'newest': {
           const diff = getComparableDateScore(b) - getComparableDateScore(a);
-          return diff !== 0 ? diff : getNumericRegOrder(b) - getNumericRegOrder(a);
+          if (diff !== 0) return diff;
+          const createdDiff = getInputTimestampScore(b) - getInputTimestampScore(a);
+          return createdDiff !== 0 ? createdDiff : getNumericRegOrder(b) - getNumericRegOrder(a);
+        }
+        case 'input_newest':
+        default: {
+          const createdDiff = getInputTimestampScore(b) - getInputTimestampScore(a);
+          if (createdDiff !== 0) return createdDiff;
+          const dateDiff = getComparableDateScore(b) - getComparableDateScore(a);
+          return dateDiff !== 0 ? dateDiff : getNumericRegOrder(b) - getNumericRegOrder(a);
         }
       }
     });
@@ -277,6 +295,11 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     };
   }, [filteredAndSortedCertificates]);
 
+  const unsyncedLocalRecords = useMemo(
+    () => roleScopedCertificates.filter((c) => c.source !== 'sheet'),
+    [roleScopedCertificates]
+  );
+
   const handleResetFilters = () => {
     setSearchQuery('');
     setRegionalFilter('ALL');
@@ -284,7 +307,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     setGenderFilter('ALL');
     setNationalityFilter('ALL');
     setDriveFilter('ALL');
-    setSortBy('newest');
+    setSortBy('input_newest');
   };
 
   const handleCopySpreadsheet = async () => {
@@ -359,6 +382,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
                 onChange={(e) => setSortBy(e.target.value as SortOption)}
                 className="w-full lg:w-auto pl-8 pr-8 py-2.5 min-h-[44px] text-xs sm:text-sm font-semibold text-slate-800 bg-mqc-50/70 border border-mqc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-mqc-600/20 focus:border-mqc-600"
               >
+                <option value="input_newest">Terbaru (Baru Diinput)</option>
                 <option value="newest">Terbaru (Tgl Ikrar)</option>
                 <option value="oldest">Terlawas (Tgl Ikrar)</option>
                 <option value="name_asc">Nama Mualaf (A → Z)</option>
@@ -574,6 +598,38 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
         </div>
       </div>
 
+      {/* Unsynced Local Records Banner -> 1-click push to Google Sheets Data_Mualaf */}
+      {unsyncedLocalRecords.length > 0 && (
+        <div className="bg-amber-50 border border-amber-200/90 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+          <div className="text-amber-950 leading-relaxed">
+            <strong className="font-bold">
+              {unsyncedLocalRecords.length} data baru tersimpan lokal
+            </strong>{' '}
+            dan belum tercatat di tab <span className="font-mono font-semibold">Data_Mualaf</span>{' '}
+            Google Sheets.
+          </div>
+          {sheetsConnected && onSyncRecordsToSheets ? (
+            <button
+              type="button"
+              onClick={() => onSyncRecordsToSheets([...unsyncedLocalRecords].reverse())}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            >
+              <Table2 className="w-3.5 h-3.5" />
+              Kirim {unsyncedLocalRecords.length} Data ke Data_Mualaf
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenSheetsModal}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-amber-950 bg-white border border-amber-300 hover:bg-amber-100/70 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              Hubungkan Google Sheets
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Empty States */}
       {roleScopedCertificates.length === 0 ? (
         <div className="bg-white border border-slate-200/80 rounded-2xl p-8 sm:p-12 text-center shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
@@ -654,9 +710,21 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
                         {cert.birthName}
                       </div>
                     </div>
-                    <span className="text-xs font-semibold text-mqc-800 bg-mqc-50 px-2 py-0.5 rounded-lg shrink-0">
-                      {cert.regionalCode}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {cert.source !== 'sheet' && sheetsConnected && onSyncRecordsToSheets && (
+                        <button
+                          type="button"
+                          onClick={() => onSyncRecordsToSheets([cert])}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 px-2 py-0.5 rounded-lg"
+                        >
+                          <Table2 className="w-3 h-3" />
+                          Kirim Sheet
+                        </button>
+                      )}
+                      <span className="text-xs font-semibold text-mqc-800 bg-mqc-50 px-2 py-0.5 rounded-lg">
+                        {cert.regionalCode}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="text-xs text-slate-600 space-y-1">
@@ -840,6 +908,17 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
                                 <Copy className="w-3 h-3" />
                               )}
                             </button>
+                            {cert.source !== 'sheet' && sheetsConnected && onSyncRecordsToSheets && (
+                              <button
+                                type="button"
+                                onClick={() => onSyncRecordsToSheets([cert])}
+                                title="Belum masuk Google Sheets — klik untuk kirim ke Data_Mualaf"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-sans font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 rounded"
+                              >
+                                <Table2 className="w-2.5 h-2.5" />
+                                Kirim Sheet
+                              </button>
+                            )}
                           </div>
                         </td>
                         <td className="py-2.5 px-3 border-r border-slate-100 text-slate-700 tabular-nums whitespace-nowrap">

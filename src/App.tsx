@@ -43,6 +43,7 @@ import {
   signInWithGoogleDrive,
   signOutGoogleDrive,
   subscribeDriveAuth,
+  UnauthorizedDomainError,
   uploadBlobToDriveFolder,
 } from './services/googleDrive';
 import {
@@ -52,6 +53,7 @@ import {
   extractSpreadsheetId,
   fetchDataMualafFromGoogleApi,
   fetchPortalUsersFromGoogleApi,
+  fetchPublicMualafAndUsersFallback,
   inspectSpreadsheetMetadata,
   seedUserSheetInGoogleApi,
   upsertUserRowInGoogleApi,
@@ -163,6 +165,7 @@ export default function App() {
   const [pendingSheetsWrite, setPendingSheetsWrite] = useState<PendingSheetsWrite | null>(null);
   const [isWritingSheets, setIsWritingSheets] = useState(false);
   const [pendingWaNotif, setPendingWaNotif] = useState<AdminWaNotificationPayload | null>(null);
+  const [unauthorizedDomainHost, setUnauthorizedDomainHost] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [formData, setFormData] = useState<CertificateFormData>(() => {
@@ -366,11 +369,21 @@ export default function App() {
     setIsSigningInDrive(true);
     try {
       const { user } = await signInWithGoogleDrive();
+      setUnauthorizedDomainHost(null);
       setDriveAuthState(getDriveAuthState());
       showToast('success', `Akun Google terhubung (${user.email ?? 'Drive & Sheets'}).`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.';
-      showToast('error', msg);
+      if (err instanceof UnauthorizedDomainError) {
+        setUnauthorizedDomainHost(err.hostname);
+        setShowSheetsModal(true);
+        showToast(
+          'error',
+          `Domain "${err.hostname}" belum terdaftar di Firebase Authorized Domains. Lihat panduan cepat di jendela Pengaturan Sheets.`
+        );
+      } else {
+        const msg = err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.';
+        showToast('error', msg);
+      }
     } finally {
       setIsSigningInDrive(false);
     }
@@ -421,16 +434,44 @@ export default function App() {
           throw new Error('ID Google Spreadsheet belum valid.');
         }
 
+        const dataTab = cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+        const userTab = cfg.userSheetName || DEFAULT_USER_SHEET_NAME;
+
         let token = getInMemoryDriveToken();
         if (!token) {
           if (silentIfNoToken) return;
-          const authRes = await signInWithGoogleDrive();
-          setDriveAuthState(getDriveAuthState());
-          token = authRes.accessToken;
+          try {
+            const authRes = await signInWithGoogleDrive();
+            setUnauthorizedDomainHost(null);
+            setDriveAuthState(getDriveAuthState());
+            token = authRes.accessToken;
+          } catch (authErr) {
+            if (authErr instanceof UnauthorizedDomainError) {
+              setUnauthorizedDomainHost(authErr.hostname);
+              // Automatic fallback: attempt public read-only CSV fetch (works on Vercel if sheet is viewable by link)
+              const pub = await fetchPublicMualafAndUsersFallback(spreadsheetId, dataTab, userTab);
+              if (pub.reachable) {
+                setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users));
+                const updatedCfg: SheetsSyncConfig = {
+                  ...cfg,
+                  spreadsheetId,
+                  dataSheetName: dataTab,
+                  userSheetName: userTab,
+                  lastSyncedAt: new Date().toISOString(),
+                };
+                setSheetsConfig(updatedCfg);
+                saveSheetsConfig(updatedCfg);
+                showToast(
+                  'success',
+                  `Berhasil tarik ${pub.records.length} data & ${pub.users.length} akun (Mode Baca Publik). Untuk tulis otomatis/Drive di Vercel, tambahkan "${authErr.hostname}" di Firebase Console atau pakai Apps Script.`
+                );
+                return;
+              }
+              setShowSheetsModal(true);
+            }
+            throw authErr;
+          }
         }
-
-        const dataTab = cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
-        const userTab = cfg.userSheetName || DEFAULT_USER_SHEET_NAME;
 
         const [meta, mualafRes, userRes] = await Promise.all([
           inspectSpreadsheetMetadata(token, spreadsheetId),
@@ -552,9 +593,16 @@ export default function App() {
       if (cfg.mode === 'apps_script') {
         if (pendingSheetsWrite.kind === 'append_mualaf') {
           await pushRowsToGoogleSheets(cfg.webhookUrl, pendingSheetsWrite.records, db.regionals);
+          const writtenIds = new Set(pendingSheetsWrite.records.map((r) => r.id));
+          setDb((prev) => ({
+            ...prev,
+            certificates: prev.certificates.map((c) =>
+              writtenIds.has(c.id) ? { ...c, source: 'sheet' } : c
+            ),
+          }));
           showToast(
             'success',
-            `${pendingSheetsWrite.records.length} data berhasil dikirim ke sheet ${cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME}.`
+            `${pendingSheetsWrite.records.length} data berhasil masuk ke sheet ${cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME}.`
           );
         } else if (pendingSheetsWrite.kind === 'seed_users') {
           await pushUsersToAppsScript(cfg.webhookUrl, pendingSheetsWrite.users);
@@ -592,9 +640,16 @@ export default function App() {
           records: pendingSheetsWrite.records,
           regionals: db.regionals,
         });
+        const writtenIds = new Set(pendingSheetsWrite.records.map((r) => r.id));
+        setDb((prev) => ({
+          ...prev,
+          certificates: prev.certificates.map((c) =>
+            writtenIds.has(c.id) ? { ...c, source: 'sheet' } : c
+          ),
+        }));
         showToast(
           'success',
-          `${res.inserted} data mualaf berhasil ditambahkan ke sheet "${res.actualSheetName}".`
+          `${res.inserted} data mualaf berhasil masuk ke Google Sheets (${res.updatedRange || res.actualSheetName}).`
         );
       } else if (pendingSheetsWrite.kind === 'seed_users') {
         const res = await seedUserSheetInGoogleApi({
@@ -711,6 +766,17 @@ export default function App() {
           certificates: prev.certificates.map((c) => (c.id === existing.id ? updatedRecord : c)),
         }));
         setEditingRegNumber(nextRegNumber);
+
+        // If this edited record has not been written to Google Sheets yet, prompt to sync it
+        if (
+          !skipSheetsPrompt &&
+          existing.source !== 'sheet' &&
+          sheetsConfig.autoSync &&
+          isSheetsConfigReady(sheetsConfig)
+        ) {
+          requestAppendMualafConfirmation([updatedRecord]);
+        }
+
         return updatedRecord;
       }
 
@@ -986,6 +1052,20 @@ export default function App() {
     });
   };
 
+  const handlePrintCurrentCertificate = () => {
+    if (formData.birthName.trim() && !editingCertId) {
+      if (formData.isManualRegNumber && !formData.manualRegNumber.trim()) {
+        showToast('error', 'Nomor surat manual tidak boleh kosong.');
+        return;
+      }
+      const saved = persistCertificate();
+      if (saved) {
+        showToast('success', `Data masuk ke Database Mualaf (${saved.registrationNumber}).`);
+      }
+    }
+    triggerPrint();
+  };
+
   const handleDownloadCertificatePdf = (cert: CertificateRecord) => {
     setPdfExportJob({
       id: cert.id,
@@ -1187,6 +1267,7 @@ export default function App() {
           driveHasToken={driveAuthState.hasAccessToken}
           isSigningInDrive={isSigningInDrive}
           isSyncingSheets={isSyncingSheets}
+          unauthorizedDomainHost={unauthorizedDomainHost}
           onSignInDrive={handleSignInDrive}
           onSignOutDrive={handleSignOutDrive}
           onSaveConfig={handleSaveSheetsConfig}
@@ -1561,7 +1642,7 @@ export default function App() {
             onRequestDriveUpload={handleRequestDriveUpload}
             onRequestWhatsAppNotif={handleRequestGeneratorWhatsAppNotif}
             onResetForm={handleResetForm}
-            onPrintOnly={triggerPrint}
+            onPrintOnly={handlePrintCurrentCertificate}
             onDownloadCurrentPdf={handleDownloadCurrentPdf}
             isGeneratingPdf={isGeneratingCurrentPdf}
             isUploadingDrive={isUploadingDrive}
@@ -1588,6 +1669,7 @@ export default function App() {
             onExportJson={handleExportJson}
             onImportJson={handleImportJson}
             onOpenSheetsModal={() => setShowSheetsModal(true)}
+            onSyncRecordsToSheets={(records) => requestAppendMualafConfirmation(records)}
             onGoToGenerator={() => setActiveTab('generator')}
             onNotifyAdminWhatsApp={handleNotifyArchiveWhatsApp}
             downloadingId={pdfExportJob?.id ?? null}

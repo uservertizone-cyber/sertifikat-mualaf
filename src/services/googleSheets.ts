@@ -260,9 +260,64 @@ function parseNationalityValue(raw: string, rawCountry = ''): {
   return { nationality: 'WNI', countryName: 'Indonesia' };
 }
 
+const INDONESIAN_MONTHS = [
+  'Januari',
+  'Februari',
+  'Maret',
+  'April',
+  'Mei',
+  'Juni',
+  'Juli',
+  'Agustus',
+  'September',
+  'Oktober',
+  'November',
+  'Desember',
+];
+
+const RECOGNIZED_HEADER_PATTERNS: RegExp[] = [
+  /no.*reg|nomor.*reg|no.*surat|nomor.*surat|no.*sertifikat|nomor.*sertifikat|registration/,
+  /nama.*lahir|nama.*mualaf|nama.*lengkap|birth.*name|^nama$/,
+  /alamat|address|domisili/,
+  /nik|ktp|passport|paspor|sim|identitas/,
+  /tgl.*ikrar|tanggal.*ikrar|tgl.*syahadat|tanggal.*syahadat|hari.*tanggal|ikrar.*date|^tanggal$|^tgl$/,
+  /kode.*reg|^regional$|cabang|wilayah/,
+  /agama/,
+  /tempat.*lahir|tanggal.*lahir|tgl.*lahir|^ttl$/,
+  /jenis.*kelamin|gender|kelamin|^jk$/,
+];
+
+function detectDataHeaderRowIndex(rows: string[][]): number {
+  const maxCheck = Math.min(rows.length, 6);
+  let bestIdx = 0;
+  let bestScore = -1;
+
+  for (let i = 0; i < maxCheck; i += 1) {
+    const row = rows[i];
+    if (!Array.isArray(row) || row.length === 0) continue;
+    let score = 0;
+    for (const cell of row) {
+      const h = normalizeHeader(String(cell ?? ''));
+      if (!h) continue;
+      if (RECOGNIZED_HEADER_PATTERNS.some((pat) => pat.test(h))) {
+        score += 1;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  return bestScore >= 2 ? bestIdx : 0;
+}
+
 export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
   if (!Array.isArray(rows) || rows.length < 2) return [];
-  const headers = rows[0].map((h) => normalizeHeader(String(h ?? '')));
+  const headerRowIdx = detectDataHeaderRowIndex(rows);
+  if (headerRowIdx >= rows.length - 1) return [];
+
+  const headers = rows[headerRowIdx].map((h) => normalizeHeader(String(h ?? '')));
 
   const findCol = (patterns: RegExp[]): number => {
     for (const pat of patterns) {
@@ -273,25 +328,43 @@ export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
   };
 
   const colIdx = {
-    regNumber: findCol([/no.*reg/, /nomor.*reg/, /nomor.*surat/, /no.*sertifikat/, /registration/]),
+    regNumber: findCol([
+      /no.*reg/,
+      /nomor.*reg/,
+      /no.*surat/,
+      /nomor.*surat/,
+      /no.*sertifikat/,
+      /nomor.*sertifikat/,
+      /registration/,
+    ]),
     issueDate: findCol([/tgl.*terbit/, /tanggal.*terbit/, /issue.*date/]),
-    ikrarDate: findCol([/tgl.*ikrar/, /tanggal.*ikrar/, /tanggal.*syahadat/, /ikrar.*date/, /^tanggal$/]),
-    regionalCode: findCol([/kode.*reg/, /^regional$/, /cabang/]),
+    ikrarDate: findCol([
+      /tgl.*ikrar/,
+      /tanggal.*ikrar/,
+      /tgl.*syahadat/,
+      /tanggal.*syahadat/,
+      /hari.*tanggal/,
+      /ikrar.*date/,
+      /^tanggal$/,
+      /^tgl$/,
+    ]),
+    regionalCode: findCol([/kode.*reg/, /^regional$/, /cabang/, /mqc.*reg/]),
     ikrarLocation: findCol([/lokasi.*ikrar/, /tempat.*ikrar/, /lokasi/]),
     birthName: findCol([/nama.*lahir/, /nama.*mualaf/, /nama.*lengkap/, /birth.*name/, /^nama$/]),
-    gender: findCol([/jenis.*kelamin/, /gender/, /kelamin/, /^jk$/]),
+    gender: findCol([/jenis.*kelamin/, /gender/, /kelamin/, /^jk$/, /^l\s*p$/]),
     nationality: findCol([/kewarganegaraan/, /nationality/, /warga.*negara/, /wni.*wna/]),
-    country: findCol([/^negara$/, /negara.*asal/, /country/]),
+    country: findCol([/^negara$/, /negara.*asal/, /asal.*negara/, /country/]),
+    ttlCombined: findCol([/^ttl$/, /tempat.*(tgl|tanggal).*lahir/]),
     birthPlace: findCol([/tempat.*lahir/, /place.*birth/]),
     birthDate: findCol([/tanggal.*lahir/, /tgl.*lahir/, /date.*birth/]),
     address: findCol([/alamat/, /address/, /domisili/]),
-    formerReligion: findCol([/agama.*sebelum/, /agama.*asal/, /former.*religion/, /^agama$/]),
+    formerReligion: findCol([/agama.*sebelum/, /agama.*asal/, /agama.*lama/, /former.*religion/, /^agama$/]),
     idNumber: findCol([/nik/, /ktp/, /passport/, /paspor/, /sim/, /identitas/]),
-    pengurus: findCol([/pengurus/, /team/, /pembimbing/, /ustadz/]),
+    pengurus: findCol([/pengurus/, /team/, /pembimbing/, /ustadz/, /petugas/]),
     saksi: findCol([/saksi/, /witness/]),
     kua: findCol([/kua/]),
-    driveUrl: findCol([/drive/, /folder/, /dokumen/, /berkas/, /link/]),
-    createdAt: findCol([/waktu.*input/, /created/, /timestamp/]),
+    driveUrl: findCol([/drive/, /folder/, /dokumen/, /berkas/, /link/, /lampiran/]),
+    createdAt: findCol([/waktu.*input/, /created/, /timestamp/, /tgl.*input/, /tanggal.*input/]),
   };
 
   const getCell = (row: string[], idx: number): string =>
@@ -299,7 +372,7 @@ export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
 
   const parsedRecords: CertificateRecord[] = [];
 
-  for (let i = 1; i < rows.length; i += 1) {
+  for (let i = headerRowIdx + 1; i < rows.length; i += 1) {
     const row = rows[i];
     if (!row || row.every((cell) => !String(cell ?? '').trim())) continue;
 
@@ -331,6 +404,19 @@ export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
     const driveUrl = getCell(row, colIdx.driveUrl);
     const createdAtRaw = getCell(row, colIdx.createdAt);
 
+    let parsedBirthPlace = getCell(row, colIdx.birthPlace);
+    let parsedBirthDate = getCell(row, colIdx.birthDate);
+    if ((!parsedBirthPlace || !parsedBirthDate) && colIdx.ttlCombined >= 0) {
+      const ttlRaw = getCell(row, colIdx.ttlCombined);
+      if (ttlRaw.includes(',')) {
+        const [p, ...rest] = ttlRaw.split(',');
+        if (!parsedBirthPlace) parsedBirthPlace = p.trim();
+        if (!parsedBirthDate) parsedBirthDate = rest.join(',').trim();
+      } else if (!parsedBirthPlace) {
+        parsedBirthPlace = ttlRaw;
+      }
+    }
+
     parsedRecords.push({
       id: `sheet-r${i + 1}-${regNumber || 'row'}-${birthName.slice(0, 18)}`.replace(/\s+/g, '_'),
       registrationNumber: regNumber || `ROW-${i}`,
@@ -342,8 +428,8 @@ export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
       manualRegNumber: '',
       incrementCountersOnManual: false,
       birthName: birthName.toUpperCase(),
-      birthPlace: getCell(row, colIdx.birthPlace).toUpperCase(),
-      birthDateText: getCell(row, colIdx.birthDate).toUpperCase(),
+      birthPlace: parsedBirthPlace.toUpperCase(),
+      birthDateText: parsedBirthDate.toUpperCase(),
       address: getCell(row, colIdx.address).toUpperCase(),
       formerReligion: hideFormerReligion ? '' : rawReligion.toUpperCase(),
       hideFormerReligion,
@@ -439,7 +525,7 @@ export async function fetchDataMualafFromGoogleApi(
 
   const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
     spreadsheetId
-  )}/values/${encodeURIComponent(`'${matched}'!A1:Z5000`)}`;
+  )}/values/${encodeURIComponent(`'${matched}'!A1:AZ5000`)}`;
 
   const data = await sheetsFetchJson<{ values?: string[][] }>(url, accessToken);
   return {
@@ -473,8 +559,108 @@ export async function fetchPortalUsersFromGoogleApi(
   };
 }
 
-function buildRecordRowByHeaders(
-  headers: string[],
+function parseCsvToRows(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < csvText.length; i += 1) {
+    const ch = csvText[i];
+    const next = csvText[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' && next === '\n') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+      i += 1;
+    } else if (ch === '\n' || ch === '\r') {
+      row.push(cell);
+      rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    rows.push(row);
+  }
+
+  return rows;
+}
+
+async function fetchPublicSheetCsvRows(
+  spreadsheetId: string,
+  sheetName: string
+): Promise<string[][] | null> {
+  const url = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+    spreadsheetId
+  )}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
+  const res = await fetch(url, { method: 'GET' });
+  if (!res.ok) return null;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const text = await res.text();
+  if (
+    contentType.includes('text/html') ||
+    text.trimStart().startsWith('<!DOCTYPE') ||
+    text.trimStart().startsWith('<html')
+  ) {
+    return null;
+  }
+  return parseCsvToRows(text);
+}
+
+export async function fetchPublicMualafAndUsersFallback(
+  spreadsheetId: string,
+  dataSheetName: string = DEFAULT_DATA_SHEET_NAME,
+  userSheetName: string = DEFAULT_USER_SHEET_NAME
+): Promise<{
+  records: CertificateRecord[];
+  users: PortalUserAccount[];
+  reachable: boolean;
+}> {
+  try {
+    const [dataRows, userRows] = await Promise.all([
+      fetchPublicSheetCsvRows(spreadsheetId, dataSheetName),
+      fetchPublicSheetCsvRows(spreadsheetId, userSheetName),
+    ]);
+
+    if (!dataRows && !userRows) {
+      return { records: [], users: [], reachable: false };
+    }
+
+    return {
+      records: dataRows ? parseDataMualafValues(dataRows) : [],
+      users: userRows ? parseUserSheetValues(userRows) : [],
+      reachable: true,
+    };
+  } catch {
+    return { records: [], users: [], reachable: false };
+  }
+}
+
+function buildStandardMualafRow(
   cert: CertificateRecord,
   regionalMap: Map<string, string>
 ): string[] {
@@ -482,59 +668,117 @@ function buildRecordRowByHeaders(
   const natLabel = formatNationalityLabel(cert);
   const addressClean = (cert.address || '').replace(/\r?\n/g, ' ');
   const religionVal = cert.hideFormerReligion ? '(Disembunyikan)' : cert.formerReligion || '';
+  const safeIdNumber = /^\d{12,}$/.test((cert.idNumber || '').trim())
+    ? `'${cert.idNumber.trim()}`
+    : cert.idNumber || '';
+
+  return [
+    cert.registrationNumber,
+    cert.issueDate,
+    cert.ikrarDate,
+    cert.regionalCode,
+    regionalName,
+    cert.ikrarLocation,
+    cert.birthName,
+    cert.gender || '-',
+    natLabel,
+    cert.birthPlace,
+    cert.birthDateText,
+    addressClean,
+    religionVal,
+    safeIdNumber,
+    cert.pengurusName,
+    cert.saksiName,
+    cert.showKuaColumn ? 'Ya' : 'Tidak',
+    cert.driveFolderUrl || '',
+    cert.createdAt,
+  ];
+}
+
+function buildRecordRowByHeaders(
+  headers: string[],
+  cert: CertificateRecord,
+  regionalMap: Map<string, string>,
+  rowSeqNumber: number
+): string[] {
+  const regionalName = regionalMap.get(cert.regionalCode) ?? cert.regionalCode;
+  const natLabel = formatNationalityLabel(cert);
+  const addressClean = (cert.address || '').replace(/\r?\n/g, ' ');
+  const religionVal = cert.hideFormerReligion ? '(Disembunyikan)' : cert.formerReligion || '';
+  const safeIdNumber = /^\d{12,}$/.test((cert.idNumber || '').trim())
+    ? `'${cert.idNumber.trim()}`
+    : cert.idNumber || '';
+
+  const ikrarDateObj = cert.ikrarDate ? new Date(`${cert.ikrarDate}T00:00:00`) : new Date();
+  const validIkrarDate = !Number.isNaN(ikrarDateObj.getTime());
+  const ikrarMonthId = validIkrarDate ? INDONESIAN_MONTHS[ikrarDateObj.getMonth()] || '' : '';
+  const ikrarYear = validIkrarDate ? String(ikrarDateObj.getFullYear()) : '';
 
   if (headers.length === 0) {
-    return [
-      cert.registrationNumber,
-      cert.issueDate,
-      cert.ikrarDate,
-      cert.regionalCode,
-      regionalName,
-      cert.ikrarLocation,
-      cert.birthName,
-      cert.gender || '-',
-      natLabel,
-      cert.birthPlace,
-      cert.birthDateText,
-      addressClean,
-      religionVal,
-      cert.idNumber,
-      cert.pengurusName,
-      cert.saksiName,
-      cert.showKuaColumn ? 'Ya' : 'Tidak',
-      cert.driveFolderUrl || '',
-      cert.createdAt,
-    ];
+    return buildStandardMualafRow(cert, regionalMap);
   }
 
-  return headers.map((rawHeader) => {
+  let matchedCoreField = false;
+
+  const mapped = headers.map((rawHeader) => {
     const h = normalizeHeader(rawHeader);
-    if (/no.*reg|nomor.*reg|nomor.*surat|no.*sertifikat|registration/.test(h)) {
+    if (!h) return '';
+
+    if (/^no$|^no\s*urut$|^nomor\s*urut$/.test(h)) {
+      return String(rowSeqNumber);
+    }
+    if (
+      /no.*reg|nomor.*reg|no.*surat|nomor.*surat|no.*sertifikat|nomor.*sertifikat|registration/.test(
+        h
+      )
+    ) {
+      matchedCoreField = true;
       return cert.registrationNumber;
     }
     if (/tgl.*terbit|tanggal.*terbit|issue.*date/.test(h)) return cert.issueDate;
-    if (/tgl.*ikrar|tanggal.*ikrar|tanggal.*syahadat|ikrar.*date|^tanggal$/.test(h)) {
+    if (
+      /tgl.*ikrar|tanggal.*ikrar|tgl.*syahadat|tanggal.*syahadat|hari.*tanggal|ikrar.*date|^tanggal$|^tgl$/.test(
+        h
+      )
+    ) {
       return cert.ikrarDate;
     }
-    if (/kode.*reg|^regional$|cabang/.test(h)) return cert.regionalCode;
-    if (/wilayah/.test(h)) return regionalName;
+    if (/^bulan$/.test(h)) return ikrarMonthId;
+    if (/^tahun$/.test(h)) return ikrarYear;
+    if (/kode.*reg|^regional$|cabang|mqc.*reg/.test(h)) return cert.regionalCode;
+    if (/wilayah|nama.*regional|daerah/.test(h)) return regionalName;
     if (/lokasi.*ikrar|tempat.*ikrar|lokasi/.test(h)) return cert.ikrarLocation;
-    if (/nama.*lahir|nama.*mualaf|nama.*lengkap|birth.*name|^nama$/.test(h)) return cert.birthName;
-    if (/jenis.*kelamin|gender|kelamin|^jk$/.test(h)) return cert.gender || '-';
+    if (/nama.*lahir|nama.*mualaf|nama.*lengkap|birth.*name|^nama$/.test(h)) {
+      matchedCoreField = true;
+      return cert.birthName;
+    }
+    if (/jenis.*kelamin|gender|kelamin|^jk$|^l\s*p$/.test(h)) return cert.gender || '-';
     if (/kewarganegaraan|nationality|warga.*negara|wni.*wna/.test(h)) return natLabel;
-    if (/^negara$|negara.*asal|country/.test(h)) return cert.countryName || 'Indonesia';
+    if (/^negara$|negara.*asal|asal.*negara|country/.test(h)) return cert.countryName || 'Indonesia';
+    if (/^ttl$|tempat.*(tgl|tanggal).*lahir/.test(h)) {
+      return [cert.birthPlace, cert.birthDateText].filter(Boolean).join(', ');
+    }
     if (/tempat.*lahir|place.*birth/.test(h)) return cert.birthPlace;
     if (/tanggal.*lahir|tgl.*lahir|date.*birth/.test(h)) return cert.birthDateText;
     if (/alamat|address|domisili/.test(h)) return addressClean;
-    if (/agama.*sebelum|agama.*asal|former.*religion|^agama$/.test(h)) return religionVal;
-    if (/nik|ktp|passport|paspor|sim|identitas/.test(h)) return cert.idNumber;
-    if (/pengurus|team|pembimbing|ustadz/.test(h)) return cert.pengurusName;
+    if (/agama.*sebelum|agama.*asal|agama.*lama|former.*religion|^agama$/.test(h)) {
+      return religionVal;
+    }
+    if (/nik|ktp|passport|paspor|sim|identitas/.test(h)) return safeIdNumber;
+    if (/pengurus|team|pembimbing|ustadz|petugas/.test(h)) return cert.pengurusName;
     if (/saksi|witness/.test(h)) return cert.saksiName;
     if (/kua/.test(h)) return cert.showKuaColumn ? 'Ya' : 'Tidak';
-    if (/drive|folder|dokumen|berkas|link/.test(h)) return cert.driveFolderUrl || '';
-    if (/waktu.*input|created|timestamp/.test(h)) return cert.createdAt;
+    if (/drive|folder|dokumen|berkas|link|lampiran/.test(h)) return cert.driveFolderUrl || '';
+    if (/waktu.*input|created|timestamp|tgl.*input|tanggal.*input/.test(h)) return cert.createdAt;
     return '';
   });
+
+  // Safeguard: never append an empty row if custom headers had zero recognized core columns
+  if (!matchedCoreField) {
+    return buildStandardMualafRow(cert, regionalMap);
+  }
+
+  return mapped;
 }
 
 export async function appendMualafRowsToGoogleApi(params: {
@@ -543,7 +787,7 @@ export async function appendMualafRowsToGoogleApi(params: {
   sheetName?: string;
   records: CertificateRecord[];
   regionals: Regional[];
-}): Promise<{ inserted: number; actualSheetName: string }> {
+}): Promise<{ inserted: number; actualSheetName: string; updatedRange?: string }> {
   const {
     accessToken,
     spreadsheetId,
@@ -559,29 +803,51 @@ export async function appendMualafRowsToGoogleApi(params: {
     DATA_MUALAF_HEADERS
   );
 
-  // Read existing header row so we align columns even on custom existing Data_Mualaf sheets
-  const headerUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-    spreadsheetId
-  )}/values/${encodeURIComponent(`'${actualSheetName}'!A1:Z1`)}`;
-  const headerRes = await sheetsFetchJson<{ values?: string[][] }>(headerUrl, accessToken);
-  const existingHeaders = headerRes.values?.[0] ?? [];
+  // Read top 6 rows (A1:AZ6) so we detect the true header row even if row 1 is a title banner,
+  // and read column A to calculate auto-increment No if the sheet has a "No" column.
+  const [headerPreviewRes, colARes] = await Promise.all([
+    sheetsFetchJson<{ values?: string[][] }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${encodeURIComponent(`'${actualSheetName}'!A1:AZ6`)}`,
+      accessToken
+    ),
+    sheetsFetchJson<{ values?: string[][] }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${encodeURIComponent(`'${actualSheetName}'!A1:A5000`)}`,
+      accessToken
+    ),
+  ]);
+
+  const previewRows = headerPreviewRes.values ?? [];
+  const headerRowIdx = detectDataHeaderRowIndex(previewRows);
+  const existingHeaders = previewRows[headerRowIdx] ?? [];
+  const existingDataRowCount = Math.max(0, (colARes.values?.length ?? 1) - (headerRowIdx + 1));
 
   const regionalMap = new Map(regionals.map((r) => [r.code, r.name]));
-  const rowsToAppend = records.map((rec) =>
-    buildRecordRowByHeaders(existingHeaders, rec, regionalMap)
+  const rowsToAppend = records.map((rec, idx) =>
+    buildRecordRowByHeaders(existingHeaders, rec, regionalMap, existingDataRowCount + idx + 1)
   );
 
+  const appendRange = `'${actualSheetName}'!A${headerRowIdx + 1}:AZ`;
   const appendUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
     spreadsheetId
-  )}/values/${encodeURIComponent(`'${actualSheetName}'!A1`)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+  )}/values/${encodeURIComponent(appendRange)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
 
-  await sheetsFetchJson(appendUrl, accessToken, {
+  const appendRes = await sheetsFetchJson<{
+    updates?: { updatedRange?: string; updatedRows?: number };
+  }>(appendUrl, accessToken, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ values: rowsToAppend }),
   });
 
-  return { inserted: rowsToAppend.length, actualSheetName };
+  return {
+    inserted: appendRes.updates?.updatedRows ?? rowsToAppend.length,
+    actualSheetName,
+    updatedRange: appendRes.updates?.updatedRange,
+  };
 }
 
 export async function seedUserSheetInGoogleApi(params: {
