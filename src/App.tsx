@@ -1,0 +1,1847 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  Building2,
+  CheckCircle2,
+  CloudUpload,
+  Database,
+  Download,
+  ExternalLink,
+  FileEdit,
+  FilePlus2,
+  FolderPlus,
+  Loader2,
+  LogOut,
+  Table2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { ArchiveView } from './components/ArchiveView';
+import { CertificatePreview } from './components/CertificatePreview';
+import { DashboardView } from './components/DashboardView';
+import {
+  GeneratorView,
+  type DriveDocumentAttachments,
+} from './components/GeneratorView';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
+import { PortalLoginView } from './components/PortalLoginView';
+import { RegionalMasterView } from './components/RegionalMasterView';
+import { SheetsConnectModal } from './components/SheetsConnectModal';
+import { WhatsAppNotifModal } from './components/WhatsAppNotifModal';
+import {
+  DEFAULT_PUSAT_ACCESS_CODE,
+  INITIAL_GLOBAL_COUNTER,
+  SEED_REGIONALS,
+} from './data/seedRegionals';
+import {
+  buildDriveFolderName,
+  findOrCreateMualafDriveFolder,
+  getDriveAuthState,
+  getInMemoryDriveToken,
+  MQC_DRIVE_PARENT_FOLDER_ID,
+  MQC_DRIVE_PARENT_FOLDER_URL,
+  signInWithGoogleDrive,
+  signOutGoogleDrive,
+  subscribeDriveAuth,
+  uploadBlobToDriveFolder,
+} from './services/googleDrive';
+import {
+  appendMualafRowsToGoogleApi,
+  DEFAULT_DATA_SHEET_NAME,
+  DEFAULT_USER_SHEET_NAME,
+  extractSpreadsheetId,
+  fetchDataMualafFromGoogleApi,
+  fetchPortalUsersFromGoogleApi,
+  inspectSpreadsheetMetadata,
+  seedUserSheetInGoogleApi,
+  upsertUserRowInGoogleApi,
+} from './services/googleSheets';
+import {
+  clearDraftForm,
+  exportDatabaseJson,
+  loadDatabase,
+  loadDraftForm,
+  loadPortalSession,
+  loadSheetsConfig,
+  parseImportedDatabaseJson,
+  saveDatabase,
+  saveDraftForm,
+  savePortalSession,
+  saveSheetsConfig,
+} from './storage/mqcStorage';
+import type {
+  CertificateFormData,
+  CertificateRecord,
+  DriveUploadedFileMeta,
+  MqcDatabase,
+  PortalSession,
+  PortalUserAccount,
+  Regional,
+} from './types/mqc';
+import { buildRegistrationNumber, createInitialFormData } from './utils/certificateUtils';
+import {
+  buildPdfFilename,
+  downloadCertificatePdf,
+  generateCertificatePdfBlob,
+} from './utils/pdfGenerator';
+import {
+  fetchAllFromAppsScript,
+  mergeSyncedSheetData,
+  pushRowsToGoogleSheets,
+  pushUsersToAppsScript,
+  type SheetsSyncConfig,
+} from './utils/sheetsSync';
+import type { AdminWaNotificationPayload } from './utils/whatsappNotification';
+
+type ActiveTab = 'dashboard' | 'generator' | 'archive' | 'regionals';
+
+interface ToastState {
+  type: 'success' | 'error';
+  message: string;
+}
+
+interface PdfExportJob {
+  id: string;
+  data: CertificateFormData;
+  registrationNumber: string;
+  filename: string;
+  mode: 'download' | 'drive-blob';
+}
+
+interface PendingDriveConfirm {
+  folderName: string;
+  registrationNumber: string;
+  birthName: string;
+  attachments: DriveDocumentAttachments;
+}
+
+type PendingSheetsWrite =
+  | {
+      kind: 'append_mualaf';
+      config: SheetsSyncConfig;
+      records: CertificateRecord[];
+      title: string;
+      description: string;
+    }
+  | {
+      kind: 'seed_users';
+      config: SheetsSyncConfig;
+      users: PortalUserAccount[];
+      title: string;
+      description: string;
+    }
+  | {
+      kind: 'upsert_user';
+      config: SheetsSyncConfig;
+      user: PortalUserAccount;
+      title: string;
+      description: string;
+    };
+
+const EMPTY_ATTACHMENTS: DriveDocumentAttachments = {
+  ktp: null,
+  kk: null,
+  identityDoc: null,
+  includeCertificatePdf: true,
+};
+
+function isSheetsConfigReady(cfg: SheetsSyncConfig): boolean {
+  if (cfg.mode === 'apps_script') {
+    return Boolean(cfg.webhookUrl.trim());
+  }
+  return Boolean(extractSpreadsheetId(cfg.spreadsheetId));
+}
+
+export default function App() {
+  const [db, setDb] = useState<MqcDatabase>(() => loadDatabase());
+  const [portalSession, setPortalSession] = useState<PortalSession | null>(() =>
+    loadPortalSession()
+  );
+  const [sheetsConfig, setSheetsConfig] = useState<SheetsSyncConfig>(() => loadSheetsConfig());
+  const [showSheetsModal, setShowSheetsModal] = useState(false);
+  const [isSyncingSheets, setIsSyncingSheets] = useState(false);
+  const [pendingSheetsWrite, setPendingSheetsWrite] = useState<PendingSheetsWrite | null>(null);
+  const [isWritingSheets, setIsWritingSheets] = useState(false);
+  const [pendingWaNotif, setPendingWaNotif] = useState<AdminWaNotificationPayload | null>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
+  const [formData, setFormData] = useState<CertificateFormData>(() => {
+    const session = loadPortalSession();
+    const initialDb = loadDatabase();
+    const draft = loadDraftForm();
+    if (draft) {
+      if (session?.role === 'regional' && session.regionalCode) {
+        const reg = initialDb.regionals.find((r) => r.code === session.regionalCode);
+        return {
+          ...draft,
+          regionalCode: session.regionalCode,
+          ikrarLocation:
+            draft.regionalCode === session.regionalCode
+              ? draft.ikrarLocation
+              : reg?.defaultLocation ?? draft.ikrarLocation,
+        };
+      }
+      return draft;
+    }
+    return createInitialFormData(
+      initialDb.regionals,
+      session?.role === 'regional' ? session.regionalCode : null
+    );
+  });
+
+  const [editingCertId, setEditingCertId] = useState<string | null>(null);
+  const [editingRegNumber, setEditingRegNumber] = useState<string | null>(null);
+  const [reprintRecord, setReprintRecord] = useState<CertificateRecord | null>(null);
+  const [pdfExportJob, setPdfExportJob] = useState<PdfExportJob | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+
+  // Google Drive & Sheets OAuth Auth states
+  const [driveAuthState, setDriveAuthState] = useState(() => getDriveAuthState());
+  const [isSigningInDrive, setIsSigningInDrive] = useState(false);
+  const [attachments, setAttachments] = useState<DriveDocumentAttachments>(EMPTY_ATTACHMENTS);
+  const [pendingDriveConfirm, setPendingDriveConfirm] = useState<PendingDriveConfirm | null>(null);
+  const [isUploadingDrive, setIsUploadingDrive] = useState(false);
+  const [driveUploadProgress, setDriveUploadProgress] = useState<string | null>(null);
+
+  const pdfExportRef = useRef<HTMLDivElement | null>(null);
+  const driveBlobResolverRef = useRef<((blob: Blob | null) => void) | null>(null);
+  const hasAutoPulledRef = useRef(false);
+
+  const showToast = useCallback((type: 'success' | 'error', message: string) => {
+    setToast({ type, message });
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeDriveAuth(() => {
+      setDriveAuthState(getDriveAuthState());
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 4800);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => {
+    saveDatabase(db);
+  }, [db]);
+
+  useEffect(() => {
+    if (!editingCertId) {
+      saveDraftForm(formData);
+    }
+  }, [formData, editingCertId]);
+
+  useEffect(() => {
+    const handleAfterPrint = () => {
+      setReprintRecord(null);
+    };
+    window.addEventListener('afterprint', handleAfterPrint);
+    return () => window.removeEventListener('afterprint', handleAfterPrint);
+  }, []);
+
+  // Off-screen 210x330mm PDF rendering handler (both direct download and Drive Blob capture)
+  useEffect(() => {
+    if (!pdfExportJob) return;
+    let cancelled = false;
+
+    const runPdfExport = async () => {
+      const targetEl = pdfExportRef.current?.firstElementChild as HTMLElement | null;
+      if (!targetEl) {
+        if (!cancelled) {
+          if (pdfExportJob.mode === 'drive-blob') {
+            driveBlobResolverRef.current?.(null);
+            driveBlobResolverRef.current = null;
+          } else {
+            showToast('error', 'Elemen pratinjau PDF belum siap.');
+          }
+          setPdfExportJob(null);
+        }
+        return;
+      }
+
+      try {
+        if (pdfExportJob.mode === 'drive-blob') {
+          const blob = await generateCertificatePdfBlob(targetEl);
+          if (!cancelled) {
+            driveBlobResolverRef.current?.(blob);
+            driveBlobResolverRef.current = null;
+          }
+        } else {
+          await downloadCertificatePdf(targetEl, pdfExportJob.filename);
+          if (!cancelled) {
+            showToast('success', `File ${pdfExportJob.filename} (210×330 mm) berhasil diunduh.`);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          if (pdfExportJob.mode === 'drive-blob') {
+            driveBlobResolverRef.current?.(null);
+            driveBlobResolverRef.current = null;
+          } else {
+            const msg = err instanceof Error ? err.message : 'Gagal membuat file PDF.';
+            showToast('error', msg);
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setPdfExportJob(null);
+        }
+      }
+    };
+
+    const timer = window.setTimeout(() => {
+      void runPdfExport();
+    }, 90);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [pdfExportJob, showToast]);
+
+  const isPusat = portalSession?.role === 'pusat';
+  const lockedRegionalCode =
+    portalSession?.role === 'regional' ? portalSession.regionalCode : null;
+
+  const sheetsConnected = useMemo(() => isSheetsConfigReady(sheetsConfig), [sheetsConfig]);
+
+  const roleScopedCertificatesCount = useMemo(() => {
+    if (!lockedRegionalCode) return db.certificates.length;
+    return db.certificates.filter((c) => c.regionalCode === lockedRegionalCode).length;
+  }, [db.certificates, lockedRegionalCode]);
+
+  const currentEffectiveRegNumber = useMemo(() => {
+    const targetRegional =
+      db.regionals.find((r) => r.code === formData.regionalCode) ?? db.regionals[0];
+    const autoNum = buildRegistrationNumber({
+      globalNumber: db.lastGlobalCounter + 1,
+      regionalCode: targetRegional?.code ?? formData.regionalCode,
+      regionalNumber: (targetRegional?.lastCounter ?? 0) + 1,
+      issueDate: formData.issueDate,
+    });
+    if (formData.isManualRegNumber) {
+      return formData.manualRegNumber.trim() || autoNum;
+    }
+    if (editingCertId && editingRegNumber) {
+      return editingRegNumber;
+    }
+    return autoNum;
+  }, [
+    db.regionals,
+    db.lastGlobalCounter,
+    formData.regionalCode,
+    formData.issueDate,
+    formData.isManualRegNumber,
+    formData.manualRegNumber,
+    editingCertId,
+    editingRegNumber,
+  ]);
+
+  const buildAllPortalUsersList = useCallback(
+    (regionalsList: Regional[], pusatPass: string): PortalUserAccount[] => [
+      {
+        regionalCode: 'PUSAT',
+        wilayah: 'Nasional (Semua Regional)',
+        role: 'pusat',
+        pic: 'Admin Pusat MQC',
+        password: pusatPass || DEFAULT_PUSAT_ACCESS_CODE,
+        active: true,
+      },
+      ...regionalsList.map((r) => ({
+        regionalCode: r.code.toUpperCase(),
+        wilayah: r.name,
+        role: 'regional' as const,
+        pic: r.pic || '-',
+        password: r.accessCode || r.code,
+        active: r.isActive !== false,
+      })),
+    ],
+    []
+  );
+
+  const handleSignInDrive = useCallback(async () => {
+    setIsSigningInDrive(true);
+    try {
+      const { user } = await signInWithGoogleDrive();
+      setDriveAuthState(getDriveAuthState());
+      showToast('success', `Akun Google terhubung (${user.email ?? 'Drive & Sheets'}).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.';
+      showToast('error', msg);
+    } finally {
+      setIsSigningInDrive(false);
+    }
+  }, [showToast]);
+
+  const handleSignOutDrive = useCallback(async () => {
+    try {
+      await signOutGoogleDrive();
+      setDriveAuthState(getDriveAuthState());
+      showToast('success', 'Koneksi akun Google diputuskan.');
+    } catch {
+      showToast('error', 'Gagal memutus koneksi akun Google.');
+    }
+  }, [showToast]);
+
+  // Read-only pull from Google Sheets (Data_Mualaf + User tabs)
+  const handlePullFromSheets = useCallback(
+    async (overrideConfig?: SheetsSyncConfig, silentIfNoToken = false) => {
+      const cfg = overrideConfig ?? sheetsConfig;
+      if (!isSheetsConfigReady(cfg)) {
+        if (!silentIfNoToken) {
+          setShowSheetsModal(true);
+        }
+        return;
+      }
+
+      setIsSyncingSheets(true);
+      try {
+        if (cfg.mode === 'apps_script') {
+          const pulled = await fetchAllFromAppsScript(cfg.webhookUrl);
+          setDb((prev) => mergeSyncedSheetData(prev, pulled.records, pulled.users));
+          const updatedCfg: SheetsSyncConfig = {
+            ...cfg,
+            spreadsheetTitle: pulled.title || cfg.spreadsheetTitle,
+            lastSyncedAt: new Date().toISOString(),
+          };
+          setSheetsConfig(updatedCfg);
+          saveSheetsConfig(updatedCfg);
+          showToast(
+            'success',
+            `Sinkronisasi berhasil: ${pulled.records.length} data dari ${cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME} & ${pulled.users.length} akun dari ${cfg.userSheetName || DEFAULT_USER_SHEET_NAME}.`
+          );
+          return;
+        }
+
+        const spreadsheetId = extractSpreadsheetId(cfg.spreadsheetId);
+        if (!spreadsheetId) {
+          throw new Error('ID Google Spreadsheet belum valid.');
+        }
+
+        let token = getInMemoryDriveToken();
+        if (!token) {
+          if (silentIfNoToken) return;
+          const authRes = await signInWithGoogleDrive();
+          setDriveAuthState(getDriveAuthState());
+          token = authRes.accessToken;
+        }
+
+        const dataTab = cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+        const userTab = cfg.userSheetName || DEFAULT_USER_SHEET_NAME;
+
+        const [meta, mualafRes, userRes] = await Promise.all([
+          inspectSpreadsheetMetadata(token, spreadsheetId),
+          fetchDataMualafFromGoogleApi(token, spreadsheetId, dataTab),
+          fetchPortalUsersFromGoogleApi(token, spreadsheetId, userTab),
+        ]);
+
+        setDb((prev) => mergeSyncedSheetData(prev, mualafRes.records, userRes.users));
+
+        const updatedCfg: SheetsSyncConfig = {
+          ...cfg,
+          spreadsheetId,
+          spreadsheetTitle: meta.title || cfg.spreadsheetTitle,
+          dataSheetName: mualafRes.actualSheetName || dataTab,
+          userSheetName: userRes.actualSheetName || userTab,
+          lastSyncedAt: new Date().toISOString(),
+        };
+        setSheetsConfig(updatedCfg);
+        saveSheetsConfig(updatedCfg);
+
+        const userInfo = userRes.exists
+          ? `${userRes.users.length} akun dari tab ${updatedCfg.userSheetName}`
+          : `tab ${updatedCfg.userSheetName} belum dibuat`;
+        showToast(
+          'success',
+          `Berhasil tarik ${mualafRes.records.length} data dari ${updatedCfg.dataSheetName} (${userInfo}).`
+        );
+      } catch (err) {
+        if (!silentIfNoToken) {
+          const msg =
+            err instanceof Error ? err.message : 'Gagal menarik data dari Google Sheets.';
+          showToast('error', msg);
+        }
+      } finally {
+        setIsSyncingSheets(false);
+      }
+    },
+    [sheetsConfig, showToast]
+  );
+
+  // Auto-pull live Data_Mualaf & User once when ready (Apps Script immediately, or Google API if signed in)
+  useEffect(() => {
+    if (hasAutoPulledRef.current) return;
+    if (!isSheetsConfigReady(sheetsConfig)) return;
+    if (sheetsConfig.mode === 'google_api' && !driveAuthState.hasAccessToken) return;
+    hasAutoPulledRef.current = true;
+    void handlePullFromSheets(sheetsConfig, true);
+  }, [sheetsConfig, driveAuthState.hasAccessToken, handlePullFromSheets]);
+
+  // Mandatory explicit confirmation gate for ANY mutating Google Sheets API operation
+  const requestAppendMualafConfirmation = useCallback(
+    (records: CertificateRecord[], overrideConfig?: SheetsSyncConfig) => {
+      const cfg = overrideConfig ?? sheetsConfig;
+      if (!isSheetsConfigReady(cfg) || records.length === 0) return;
+      const tabName = cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+      setPendingSheetsWrite({
+        kind: 'append_mualaf',
+        config: cfg,
+        records,
+        title:
+          records.length === 1
+            ? `Tambahkan Data ke Sheet "${tabName}"?`
+            : `Kirim ${records.length} Data ke Sheet "${tabName}"?`,
+        description:
+          records.length === 1
+            ? `Baris baru untuk ${records[0].birthName} (${records[0].registrationNumber}) akan ditambahkan ke tab ${tabName}.`
+            : `Sebanyak ${records.length} baris sertifikat akan ditambahkan ke tab ${tabName} di Google Sheets.`,
+      });
+    },
+    [sheetsConfig]
+  );
+
+  const requestSeedUserSheetConfirmation = useCallback(
+    (overrideConfig?: SheetsSyncConfig) => {
+      const cfg = overrideConfig ?? sheetsConfig;
+      if (!isSheetsConfigReady(cfg)) {
+        setShowSheetsModal(true);
+        return;
+      }
+      const tabName = cfg.userSheetName || DEFAULT_USER_SHEET_NAME;
+      const users = buildAllPortalUsersList(
+        db.regionals,
+        db.pusatAccessCode || DEFAULT_PUSAT_ACCESS_CODE
+      );
+      setPendingSheetsWrite({
+        kind: 'seed_users',
+        config: cfg,
+        users,
+        title: `Buat / Sinkronkan Sheet "${tabName}"?`,
+        description: `Sistem akan membuat tab "${tabName}" (jika belum ada) dan mengisi daftar akun Admin Pusat + ${db.regionals.length} Regional beserta password login-nya.`,
+      });
+    },
+    [sheetsConfig, db.regionals, db.pusatAccessCode, buildAllPortalUsersList]
+  );
+
+  const requestUpsertSingleUserConfirmation = useCallback(
+    (user: PortalUserAccount) => {
+      if (!isSheetsConfigReady(sheetsConfig)) return;
+      const tabName = sheetsConfig.userSheetName || DEFAULT_USER_SHEET_NAME;
+      setPendingSheetsWrite({
+        kind: 'upsert_user',
+        config: sheetsConfig,
+        user,
+        title: `Perbarui Password di Sheet "${tabName}"?`,
+        description: `Akun ${user.regionalCode} (${user.wilayah}) akan diperbarui pada tab ${tabName} dengan status ${
+          user.active ? 'Aktif' : 'Nonaktif'
+        }.`,
+      });
+    },
+    [sheetsConfig]
+  );
+
+  const handleConfirmSheetsWrite = async () => {
+    if (!pendingSheetsWrite) return;
+    const cfg = pendingSheetsWrite.config;
+
+    setIsWritingSheets(true);
+    try {
+      if (cfg.mode === 'apps_script') {
+        if (pendingSheetsWrite.kind === 'append_mualaf') {
+          await pushRowsToGoogleSheets(cfg.webhookUrl, pendingSheetsWrite.records, db.regionals);
+          showToast(
+            'success',
+            `${pendingSheetsWrite.records.length} data berhasil dikirim ke sheet ${cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME}.`
+          );
+        } else if (pendingSheetsWrite.kind === 'seed_users') {
+          await pushUsersToAppsScript(cfg.webhookUrl, pendingSheetsWrite.users);
+          showToast(
+            'success',
+            `${pendingSheetsWrite.users.length} akun portal dikirim ke sheet ${cfg.userSheetName || DEFAULT_USER_SHEET_NAME}.`
+          );
+        } else {
+          await pushUsersToAppsScript(cfg.webhookUrl, [pendingSheetsWrite.user]);
+          showToast(
+            'success',
+            `Password ${pendingSheetsWrite.user.regionalCode} diperbarui di sheet ${cfg.userSheetName || DEFAULT_USER_SHEET_NAME}.`
+          );
+        }
+        setPendingSheetsWrite(null);
+        return;
+      }
+
+      const token = getInMemoryDriveToken();
+      if (!token) {
+        showToast('error', 'Silakan masuk dengan akun Google terlebih dahulu.');
+        return;
+      }
+
+      const spreadsheetId = extractSpreadsheetId(cfg.spreadsheetId);
+      if (!spreadsheetId) {
+        throw new Error('ID Google Spreadsheet tidak valid.');
+      }
+
+      if (pendingSheetsWrite.kind === 'append_mualaf') {
+        const res = await appendMualafRowsToGoogleApi({
+          accessToken: token,
+          spreadsheetId,
+          sheetName: cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME,
+          records: pendingSheetsWrite.records,
+          regionals: db.regionals,
+        });
+        showToast(
+          'success',
+          `${res.inserted} data mualaf berhasil ditambahkan ke sheet "${res.actualSheetName}".`
+        );
+      } else if (pendingSheetsWrite.kind === 'seed_users') {
+        const res = await seedUserSheetInGoogleApi({
+          accessToken: token,
+          spreadsheetId,
+          sheetName: cfg.userSheetName || DEFAULT_USER_SHEET_NAME,
+          regionals: db.regionals,
+          pusatPassword: db.pusatAccessCode || DEFAULT_PUSAT_ACCESS_CODE,
+        });
+        showToast(
+          'success',
+          res.addedCount > 0
+            ? `Tab "${res.actualSheetName}" siap (${res.addedCount} akun baru ditambahkan).`
+            : `Tab "${res.actualSheetName}" sudah memiliki seluruh akun regional.`
+        );
+      } else {
+        const res = await upsertUserRowInGoogleApi({
+          accessToken: token,
+          spreadsheetId,
+          sheetName: cfg.userSheetName || DEFAULT_USER_SHEET_NAME,
+          user: pendingSheetsWrite.user,
+        });
+        showToast(
+          'success',
+          `Akun ${pendingSheetsWrite.user.regionalCode} berhasil ${
+            res.updated ? 'diperbarui' : 'ditambahkan'
+          } di sheet "${res.actualSheetName}".`
+        );
+      }
+
+      const updatedCfg: SheetsSyncConfig = {
+        ...cfg,
+        spreadsheetId,
+        lastSyncedAt: new Date().toISOString(),
+      };
+      setSheetsConfig(updatedCfg);
+      saveSheetsConfig(updatedCfg);
+      setPendingSheetsWrite(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan perubahan ke Google Sheets.';
+      showToast('error', msg);
+    } finally {
+      setIsWritingSheets(false);
+    }
+  };
+
+  const triggerPrint = useCallback(() => {
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        window.print();
+      }, 60);
+    });
+  }, []);
+
+  const handlePortalLogin = (session: PortalSession) => {
+    savePortalSession(session);
+    setPortalSession(session);
+    setActiveTab('dashboard');
+    setEditingCertId(null);
+    setEditingRegNumber(null);
+    setFormData(
+      createInitialFormData(
+        db.regionals,
+        session.role === 'regional' ? session.regionalCode : null
+      )
+    );
+    setAttachments(EMPTY_ATTACHMENTS);
+    showToast('success', `Selamat datang di ${session.displayName}.`);
+  };
+
+  const handlePortalLogout = () => {
+    savePortalSession(null);
+    setPortalSession(null);
+    setEditingCertId(null);
+    setEditingRegNumber(null);
+  };
+
+  const persistCertificate = useCallback(
+    (skipSheetsPrompt = false): CertificateRecord | null => {
+      const nowIso = new Date().toISOString();
+
+      if (editingCertId) {
+        const existing = db.certificates.find((c) => c.id === editingCertId);
+        if (!existing) return null;
+
+        let nextRegNumber = existing.registrationNumber;
+        if (formData.isManualRegNumber) {
+          nextRegNumber = formData.manualRegNumber.trim();
+        } else if (existing.globalNumber !== null && existing.regionalNumber !== null) {
+          nextRegNumber = buildRegistrationNumber({
+            globalNumber: existing.globalNumber,
+            regionalCode: formData.regionalCode,
+            regionalNumber: existing.regionalNumber,
+            issueDate: formData.issueDate,
+          });
+        }
+
+        const updatedRecord: CertificateRecord = {
+          ...formData,
+          id: existing.id,
+          registrationNumber: nextRegNumber,
+          globalNumber: existing.globalNumber,
+          regionalNumber: existing.regionalNumber,
+          driveFolderId: existing.driveFolderId,
+          driveFolderUrl: existing.driveFolderUrl,
+          driveUploadedFiles: existing.driveUploadedFiles,
+          source: existing.source ?? 'local',
+          createdAt: existing.createdAt,
+          updatedAt: nowIso,
+        };
+
+        setDb((prev) => ({
+          ...prev,
+          certificates: prev.certificates.map((c) => (c.id === existing.id ? updatedRecord : c)),
+        }));
+        setEditingRegNumber(nextRegNumber);
+        return updatedRecord;
+      }
+
+      const effectiveRegionalCode = lockedRegionalCode ?? formData.regionalCode;
+      const targetRegional =
+        db.regionals.find((r) => r.code === effectiveRegionalCode) ?? db.regionals[0];
+
+      const shouldIncrement = !formData.isManualRegNumber || formData.incrementCountersOnManual;
+      const nextGlobal = shouldIncrement ? db.lastGlobalCounter + 1 : null;
+      const nextRegional = shouldIncrement ? targetRegional.lastCounter + 1 : null;
+
+      const registrationNumber = formData.isManualRegNumber
+        ? formData.manualRegNumber.trim()
+        : buildRegistrationNumber({
+            globalNumber: db.lastGlobalCounter + 1,
+            regionalCode: targetRegional.code,
+            regionalNumber: targetRegional.lastCounter + 1,
+            issueDate: formData.issueDate,
+          });
+
+      const newRecord: CertificateRecord = {
+        ...formData,
+        regionalCode: targetRegional.code,
+        id:
+          typeof crypto !== 'undefined' && crypto.randomUUID
+            ? crypto.randomUUID()
+            : `mqc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        registrationNumber,
+        globalNumber: nextGlobal,
+        regionalNumber: nextRegional,
+        source: 'local',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      setDb((prev) => ({
+        ...prev,
+        lastGlobalCounter: shouldIncrement ? prev.lastGlobalCounter + 1 : prev.lastGlobalCounter,
+        regionals: shouldIncrement
+          ? prev.regionals.map((r) =>
+              r.code === targetRegional.code ? { ...r, lastCounter: r.lastCounter + 1 } : r
+            )
+          : prev.regionals,
+        certificates: [newRecord, ...prev.certificates],
+      }));
+
+      clearDraftForm();
+      setEditingCertId(newRecord.id);
+      setEditingRegNumber(newRecord.registrationNumber);
+
+      if (!skipSheetsPrompt && sheetsConfig.autoSync && isSheetsConfigReady(sheetsConfig)) {
+        requestAppendMualafConfirmation([newRecord]);
+      }
+
+      if (!skipSheetsPrompt) {
+        setPendingWaNotif({
+          registrationNumber: newRecord.registrationNumber,
+          data: newRecord,
+          regional: targetRegional,
+          driveFolderUrl: newRecord.driveFolderUrl,
+          sentAt: new Date(),
+        });
+      }
+
+      return newRecord;
+    },
+    [
+      db.certificates,
+      db.lastGlobalCounter,
+      db.regionals,
+      editingCertId,
+      formData,
+      lockedRegionalCode,
+      sheetsConfig,
+      requestAppendMualafConfirmation,
+    ]
+  );
+
+  const capturePdfBlobForRecord = useCallback(
+    (record: CertificateRecord): Promise<Blob | null> => {
+      return new Promise((resolve) => {
+        driveBlobResolverRef.current = resolve;
+        setPdfExportJob({
+          id: `drive-${record.id}`,
+          data: record,
+          registrationNumber: record.registrationNumber,
+          filename: buildPdfFilename(record.registrationNumber, record.birthName),
+          mode: 'drive-blob',
+        });
+      });
+    },
+    []
+  );
+
+  const handleResetForm = useCallback(() => {
+    setEditingCertId(null);
+    setEditingRegNumber(null);
+    clearDraftForm();
+    setAttachments(EMPTY_ATTACHMENTS);
+    setFormData(createInitialFormData(db.regionals, lockedRegionalCode));
+  }, [db.regionals, lockedRegionalCode]);
+
+  const handleSaveCertificate = (action: 'save' | 'print' | 'pdf') => {
+    const saved = persistCertificate();
+    if (!saved) return;
+
+    if (action === 'pdf') {
+      setPdfExportJob({
+        id: saved.id,
+        data: saved,
+        registrationNumber: saved.registrationNumber,
+        filename: buildPdfFilename(saved.registrationNumber, saved.birthName),
+        mode: 'download',
+      });
+      showToast('success', `Data masuk ke Database Mualaf (${saved.registrationNumber}).`);
+    } else if (action === 'print') {
+      showToast('success', `Data masuk ke Database Mualaf (${saved.registrationNumber}).`);
+      triggerPrint();
+    } else {
+      showToast(
+        'success',
+        `Data ${saved.birthName} masuk ke Database Mualaf (${saved.registrationNumber}).`
+      );
+      handleResetForm();
+    }
+  };
+
+  // Opens explicit confirmation dialog before any mutating Google Drive API call
+  const handleRequestDriveUpload = (currentAttachments: DriveDocumentAttachments) => {
+    const folderName = buildDriveFolderName(currentEffectiveRegNumber);
+    setPendingDriveConfirm({
+      folderName,
+      registrationNumber: currentEffectiveRegNumber,
+      birthName: formData.birthName.trim(),
+      attachments: currentAttachments,
+    });
+  };
+
+  const handleConfirmDriveUpload = async () => {
+    if (!pendingDriveConfirm) return;
+    const token = getInMemoryDriveToken();
+    if (!token) {
+      showToast('error', 'Silakan masuk dengan akun Google terlebih dahulu untuk mengakses Drive.');
+      return;
+    }
+
+    const { attachments: filesToUpload } = pendingDriveConfirm;
+    setIsUploadingDrive(true);
+    setDriveUploadProgress('Menyimpan data & menyiapkan folder Google Drive...');
+
+    try {
+      const saved = persistCertificate(true);
+      if (!saved) {
+        throw new Error('Gagal menyimpan data sertifikat sebelum mengunggah.');
+      }
+
+      const folderName = buildDriveFolderName(saved.registrationNumber);
+      setDriveUploadProgress(`Membuat folder "${folderName}" di Google Drive...`);
+
+      const folder = await findOrCreateMualafDriveFolder(
+        token,
+        folderName,
+        MQC_DRIVE_PARENT_FOLDER_ID
+      );
+
+      const uploadedMeta: DriveUploadedFileMeta[] = [];
+
+      const fileSlots: { file: File | null; prefix: string; label: string }[] = [
+        { file: filesToUpload.ktp, prefix: 'KTP', label: 'KTP' },
+        { file: filesToUpload.kk, prefix: 'KK', label: 'KK' },
+        {
+          file: filesToUpload.identityDoc,
+          prefix: 'NIK_SIM_PASSPORT',
+          label: 'NIK / SIM / PASSPORT',
+        },
+      ];
+
+      for (const slot of fileSlots) {
+        if (!slot.file) continue;
+        setDriveUploadProgress(`Mengunggah ${slot.label} (${slot.file.name})...`);
+        const safeOriginal = slot.file.name.replace(/\s+/g, '_');
+        const uploaded = await uploadBlobToDriveFolder({
+          accessToken: token,
+          folderId: folder.id,
+          blob: slot.file,
+          fileName: `${slot.prefix}_${safeOriginal}`,
+          label: slot.label,
+        });
+        uploadedMeta.push(uploaded);
+      }
+
+      if (filesToUpload.includeCertificatePdf) {
+        setDriveUploadProgress('Membuat PDF Sertifikat 210×330 mm & mengunggah ke Drive...');
+        const pdfBlob = await capturePdfBlobForRecord(saved);
+        if (pdfBlob) {
+          const pdfName = buildPdfFilename(saved.registrationNumber, saved.birthName);
+          const uploadedPdf = await uploadBlobToDriveFolder({
+            accessToken: token,
+            folderId: folder.id,
+            blob: pdfBlob,
+            fileName: pdfName,
+            label: 'Sertifikat PDF',
+          });
+          uploadedMeta.push(uploadedPdf);
+        }
+      }
+
+      const updatedWithDrive: CertificateRecord = {
+        ...saved,
+        driveFolderId: folder.id,
+        driveFolderUrl: folder.webViewLink,
+        driveUploadedFiles: [...(saved.driveUploadedFiles ?? []), ...uploadedMeta],
+        updatedAt: new Date().toISOString(),
+      };
+
+      setDb((prev) => ({
+        ...prev,
+        certificates: prev.certificates.map((c) => (c.id === saved.id ? updatedWithDrive : c)),
+      }));
+
+      setAttachments(EMPTY_ATTACHMENTS);
+      setPendingDriveConfirm(null);
+      showToast(
+        'success',
+        `Folder "${folder.name}" berhasil dibuat di Google Drive (${uploadedMeta.length} file terunggah).`
+      );
+
+      if (sheetsConfig.autoSync && isSheetsConfigReady(sheetsConfig)) {
+        requestAppendMualafConfirmation([updatedWithDrive]);
+      }
+
+      const driveRegional = db.regionals.find((r) => r.code === updatedWithDrive.regionalCode);
+      setPendingWaNotif({
+        registrationNumber: updatedWithDrive.registrationNumber,
+        data: updatedWithDrive,
+        regional: driveRegional,
+        driveFolderUrl: updatedWithDrive.driveFolderUrl,
+        sentAt: new Date(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengunggah ke Google Drive.';
+      showToast('error', msg);
+    } finally {
+      setIsUploadingDrive(false);
+      setDriveUploadProgress(null);
+    }
+  };
+
+  const handleDownloadCurrentPdf = () => {
+    if (formData.birthName.trim()) {
+      if (formData.isManualRegNumber && !formData.manualRegNumber.trim()) {
+        showToast('error', 'Nomor surat manual tidak boleh kosong.');
+        return;
+      }
+      const saved = persistCertificate();
+      if (!saved) return;
+      setPdfExportJob({
+        id: saved.id,
+        data: saved,
+        registrationNumber: saved.registrationNumber,
+        filename: buildPdfFilename(saved.registrationNumber, saved.birthName),
+        mode: 'download',
+      });
+      return;
+    }
+
+    setPdfExportJob({
+      id: 'preview-blank',
+      data: formData,
+      registrationNumber: currentEffectiveRegNumber,
+      filename: 'Template_Sertifikat_MQC_210x330.pdf',
+      mode: 'download',
+    });
+  };
+
+  const handleDownloadCertificatePdf = (cert: CertificateRecord) => {
+    setPdfExportJob({
+      id: cert.id,
+      data: cert,
+      registrationNumber: cert.registrationNumber,
+      filename: buildPdfFilename(cert.registrationNumber, cert.birthName),
+      mode: 'download',
+    });
+  };
+
+  const handleRequestGeneratorWhatsAppNotif = () => {
+    const targetReg = db.regionals.find((r) => r.code === formData.regionalCode);
+    const existingRecord = editingCertId
+      ? db.certificates.find((c) => c.id === editingCertId)
+      : undefined;
+    setPendingWaNotif({
+      registrationNumber: currentEffectiveRegNumber,
+      data: formData,
+      regional: targetReg,
+      driveFolderUrl: existingRecord?.driveFolderUrl,
+      sentAt: new Date(),
+    });
+  };
+
+  const handleNotifyArchiveWhatsApp = (cert: CertificateRecord) => {
+    const targetReg = db.regionals.find((r) => r.code === cert.regionalCode);
+    setPendingWaNotif({
+      registrationNumber: cert.registrationNumber,
+      data: cert,
+      regional: targetReg,
+      driveFolderUrl: cert.driveFolderUrl,
+      sentAt: new Date(),
+    });
+  };
+
+  const handleEditCertificate = (cert: CertificateRecord) => {
+    setEditingCertId(cert.id);
+    setEditingRegNumber(cert.registrationNumber);
+    setFormData({
+      regionalCode: cert.regionalCode,
+      issueDate: cert.issueDate,
+      isManualRegNumber: cert.isManualRegNumber,
+      manualRegNumber: cert.manualRegNumber,
+      incrementCountersOnManual: cert.incrementCountersOnManual,
+      birthName: cert.birthName,
+      birthPlace: cert.birthPlace,
+      birthDateText: cert.birthDateText,
+      address: cert.address,
+      formerReligion: cert.formerReligion,
+      hideFormerReligion: cert.hideFormerReligion,
+      idNumber: cert.idNumber,
+      gender: cert.gender || '',
+      nationality: cert.nationality || 'WNI',
+      countryName: cert.countryName || (cert.nationality === 'WNA' ? '' : 'Indonesia'),
+      photoDataUrl: cert.photoDataUrl,
+      photoPosition: cert.photoPosition,
+      ikrarDate: cert.ikrarDate,
+      sundayWord: cert.sundayWord,
+      ikrarLocation: cert.ikrarLocation,
+      pengurusName: cert.pengurusName,
+      saksiName: cert.saksiName,
+      showKuaColumn: cert.showKuaColumn,
+    });
+    setActiveTab('generator');
+  };
+
+  const handleReprintCertificate = (cert: CertificateRecord) => {
+    setReprintRecord(cert);
+    triggerPrint();
+  };
+
+  const handleDeleteCertificate = (id: string) => {
+    setDb((prev) => ({
+      ...prev,
+      certificates: prev.certificates.filter((c) => c.id !== id),
+    }));
+    if (editingCertId === id) {
+      handleResetForm();
+    }
+    showToast('success', 'Data mualaf telah dihapus dari penyimpanan lokal.');
+  };
+
+  const handleExportJson = () => {
+    exportDatabaseJson(db);
+    showToast('success', 'Backup database JSON berhasil diunduh.');
+  };
+
+  const handleImportJson = (jsonText: string) => {
+    try {
+      const imported = parseImportedDatabaseJson(jsonText);
+      setDb(imported);
+      handleResetForm();
+      showToast(
+        'success',
+        `Berhasil mengimpor ${imported.certificates.length} data mualaf & ${imported.regionals.length} regional.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal membaca file JSON.';
+      showToast('error', msg);
+    }
+  };
+
+  const handleUpdateGlobalCounter = (nextValue: number) => {
+    setDb((prev) => ({ ...prev, lastGlobalCounter: nextValue }));
+    showToast('success', `Last Global Counter diperbarui menjadi ${nextValue}.`);
+  };
+
+  const handleUpdatePusatAccessCode = (nextCode: string) => {
+    setDb((prev) => ({ ...prev, pusatAccessCode: nextCode }));
+    showToast('success', 'Password Admin Pusat diperbarui.');
+    if (isSheetsConfigReady(sheetsConfig)) {
+      requestUpsertSingleUserConfirmation({
+        regionalCode: 'PUSAT',
+        wilayah: 'Nasional (Semua Regional)',
+        role: 'pusat',
+        pic: 'Admin Pusat MQC',
+        password: nextCode,
+        active: true,
+      });
+    }
+  };
+
+  const handleUpdateRegional = (updated: Regional) => {
+    setDb((prev) => ({
+      ...prev,
+      regionals: prev.regionals.map((r) => (r.code === updated.code ? updated : r)),
+    }));
+    showToast('success', `Data regional ${updated.code} berhasil diperbarui.`);
+    if (isSheetsConfigReady(sheetsConfig)) {
+      requestUpsertSingleUserConfirmation({
+        regionalCode: updated.code.toUpperCase(),
+        wilayah: updated.name,
+        role: 'regional',
+        pic: updated.pic || '-',
+        password: updated.accessCode || updated.code,
+        active: updated.isActive !== false,
+      });
+    }
+  };
+
+  const handleAddRegional = (created: Regional) => {
+    setDb((prev) => ({
+      ...prev,
+      regionals: [...prev.regionals, created],
+    }));
+    showToast('success', `Regional baru ${created.code} — ${created.name} ditambahkan.`);
+    if (isSheetsConfigReady(sheetsConfig)) {
+      requestUpsertSingleUserConfirmation({
+        regionalCode: created.code.toUpperCase(),
+        wilayah: created.name,
+        role: 'regional',
+        pic: created.pic || '-',
+        password: created.accessCode || created.code,
+        active: created.isActive !== false,
+      });
+    }
+  };
+
+  const handleResetToSeed = () => {
+    setDb((prev) => ({
+      ...prev,
+      lastGlobalCounter: INITIAL_GLOBAL_COUNTER,
+      pusatAccessCode: DEFAULT_PUSAT_ACCESS_CODE,
+      regionals: SEED_REGIONALS.map((r) => ({ ...r })),
+    }));
+    showToast(
+      'success',
+      `Master 22 Regional & Global Counter (${INITIAL_GLOBAL_COUNTER}) dikembalikan ke data awal.`
+    );
+  };
+
+  const handleSaveSheetsConfig = (next: SheetsSyncConfig) => {
+    setSheetsConfig(next);
+    saveSheetsConfig(next);
+    showToast(
+      'success',
+      isSheetsConfigReady(next)
+        ? 'Pengaturan Google Sheets disimpan.'
+        : 'Koneksi Google Sheets dinonaktifkan.'
+    );
+  };
+
+  const handleRequestPushAllMualaf = (overrideConfig: SheetsSyncConfig) => {
+    const recordsToSync = lockedRegionalCode
+      ? db.certificates.filter((c) => c.regionalCode === lockedRegionalCode)
+      : db.certificates;
+    requestAppendMualafConfirmation([...recordsToSync].reverse(), overrideConfig);
+  };
+
+  // Shared modals rendered both on Portal Login screen and inside authenticated app
+  const sharedOverlays = (
+    <>
+      {/* Google Sheets Connection Modal */}
+      {showSheetsModal && (
+        <SheetsConnectModal
+          config={sheetsConfig}
+          totalRecords={roleScopedCertificatesCount}
+          driveUserEmail={driveAuthState.user?.email ?? null}
+          driveHasToken={driveAuthState.hasAccessToken}
+          isSigningInDrive={isSigningInDrive}
+          isSyncingSheets={isSyncingSheets}
+          onSignInDrive={handleSignInDrive}
+          onSignOutDrive={handleSignOutDrive}
+          onSaveConfig={handleSaveSheetsConfig}
+          onPullFromSheets={(overrideCfg) => handlePullFromSheets(overrideCfg, false)}
+          onRequestSeedUserSheet={requestSeedUserSheetConfirmation}
+          onRequestPushAllMualaf={handleRequestPushAllMualaf}
+          onClose={() => setShowSheetsModal(false)}
+        />
+      )}
+
+      {/* Mandatory Confirmation Modal before any mutating Google Sheets write */}
+      {pendingSheetsWrite && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="no-print fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/45 backdrop-blur-[2px] p-0 sm:p-4"
+        >
+          <div className="w-full sm:max-w-lg bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+              <div className="flex items-center gap-2.5">
+                <span className="w-9 h-9 rounded-xl bg-mqc-50 text-mqc-700 flex items-center justify-center shrink-0">
+                  <Table2 className="w-4 h-4" />
+                </span>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    {pendingSheetsWrite.title}
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Konfirmasi perubahan sebelum menulis ke Google Sheets
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isWritingSheets}
+                onClick={() => setPendingSheetsWrite(null)}
+                aria-label="Tutup konfirmasi"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-xl disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <p className="text-slate-700 leading-relaxed">{pendingSheetsWrite.description}</p>
+
+              <div className="p-3.5 bg-mqc-50/80 border border-mqc-200/80 rounded-2xl space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Spreadsheet Tujuan:</span>
+                  <span className="font-semibold text-mqc-950 text-right truncate max-w-[240px]">
+                    {pendingSheetsWrite.config.spreadsheetTitle ||
+                      pendingSheetsWrite.config.spreadsheetId ||
+                      'Apps Script Web App'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Tab Sheet Tujuan:</span>
+                  <span className="font-mono font-bold text-mqc-800">
+                    {pendingSheetsWrite.kind === 'append_mualaf'
+                      ? pendingSheetsWrite.config.dataSheetName || DEFAULT_DATA_SHEET_NAME
+                      : pendingSheetsWrite.config.userSheetName || DEFAULT_USER_SHEET_NAME}
+                  </span>
+                </div>
+                {pendingSheetsWrite.kind === 'append_mualaf' && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-600">Jumlah Baris Ditambahkan:</span>
+                    <span className="font-mono font-bold text-slate-900">
+                      {pendingSheetsWrite.records.length} baris
+                    </span>
+                  </div>
+                )}
+                {pendingSheetsWrite.kind === 'upsert_user' && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-600">Akun / Password:</span>
+                    <span className="font-mono font-semibold text-slate-900">
+                      {pendingSheetsWrite.user.regionalCode} · {pendingSheetsWrite.user.password}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {pendingSheetsWrite.config.mode === 'google_api' && !driveAuthState.hasAccessToken && (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl space-y-2.5">
+                  <div className="text-amber-950 font-medium">
+                    Masuk dengan akun Google terlebih dahulu agar sistem dapat menulis ke Google
+                    Sheets:
+                  </div>
+                  <GoogleSignInButton
+                    onClick={() => void handleSignInDrive()}
+                    loading={isSigningInDrive}
+                    className="w-full"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-4 border-t border-slate-200 bg-slate-50/70 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isWritingSheets}
+                onClick={() => setPendingSheetsWrite(null)}
+                className="px-4 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl disabled:opacity-50"
+              >
+                Lokal Saja
+              </button>
+              <button
+                type="button"
+                disabled={
+                  isWritingSheets ||
+                  (pendingSheetsWrite.config.mode === 'google_api' && !driveAuthState.hasAccessToken)
+                }
+                onClick={() => void handleConfirmSheetsWrite()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl transition-colors disabled:opacity-50"
+              >
+                {isWritingSheets ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Table2 className="w-4 h-4" />
+                )}
+                {isWritingSheets ? 'Menyimpan...' : 'Konfirmasi & Simpan ke Sheets'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* WhatsApp Japri Notification Modal to Admin MQC Pusat (waits cleanly if Sheets modal is open) */}
+      {pendingWaNotif && !pendingSheetsWrite && (
+        <WhatsAppNotifModal
+          payload={pendingWaNotif}
+          onClose={() => setPendingWaNotif(null)}
+        />
+      )}
+
+      {/* Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`no-print fixed bottom-20 md:bottom-5 right-4 left-4 sm:left-auto z-50 flex items-center gap-2.5 px-4 py-3 text-xs sm:text-sm font-medium rounded-2xl border shadow-lg sm:max-w-md ${
+            toast.type === 'success'
+              ? 'bg-mqc-900 text-white border-mqc-700'
+              : 'bg-red-900 text-white border-red-700'
+          }`}
+        >
+          {toast.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-mqc-300 shrink-0" />
+          ) : (
+            <XCircle className="w-4 h-4 text-red-200 shrink-0" />
+          )}
+          <span>{toast.message}</span>
+        </div>
+      )}
+    </>
+  );
+
+  // Show Front Portal Gate if not signed into Admin Pusat or Admin Regional
+  if (!portalSession) {
+    return (
+      <>
+        <PortalLoginView
+          regionals={db.regionals}
+          pusatAccessCode={db.pusatAccessCode || DEFAULT_PUSAT_ACCESS_CODE}
+          sheetsConfig={sheetsConfig}
+          sheetsConnected={sheetsConnected}
+          isSyncingSheets={isSyncingSheets}
+          onOpenSheetsModal={() => setShowSheetsModal(true)}
+          onPullFromSheets={() => handlePullFromSheets(undefined, false)}
+          onLogin={handlePortalLogin}
+        />
+        {sharedOverlays}
+      </>
+    );
+  }
+
+  const isGeneratingCurrentPdf =
+    pdfExportJob !== null &&
+    pdfExportJob.mode === 'download' &&
+    (pdfExportJob.id === 'preview-blank' || pdfExportJob.id === editingCertId);
+
+  const pendingFilesList: { label: string; name: string }[] = pendingDriveConfirm
+    ? [
+        ...(pendingDriveConfirm.attachments.ktp
+          ? [{ label: 'KTP', name: pendingDriveConfirm.attachments.ktp.name }]
+          : []),
+        ...(pendingDriveConfirm.attachments.kk
+          ? [{ label: 'KK', name: pendingDriveConfirm.attachments.kk.name }]
+          : []),
+        ...(pendingDriveConfirm.attachments.identityDoc
+          ? [
+              {
+                label: 'NIK / SIM / PASSPORT',
+                name: pendingDriveConfirm.attachments.identityDoc.name,
+              },
+            ]
+          : []),
+        ...(pendingDriveConfirm.attachments.includeCertificatePdf
+          ? [
+              {
+                label: 'Sertifikat PDF (210×330 mm)',
+                name: buildPdfFilename(
+                  pendingDriveConfirm.registrationNumber,
+                  pendingDriveConfirm.birthName
+                ),
+              },
+            ]
+          : []),
+      ]
+    : [];
+
+  return (
+    <div className="min-h-screen bg-[#F4F7F3] text-slate-900 flex flex-col print:min-h-0 print:bg-white">
+      {/* Top Bar: Mobile Compact + Desktop 3-Zone Header */}
+      <header className="no-print sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-mqc-200/70">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3 md:gap-6">
+          {/* Zone 1: Brand Wordmark + Active Portal Scope */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setActiveTab('dashboard')}
+              className="flex items-center gap-2 text-base sm:text-lg font-bold tracking-tight text-mqc-900 whitespace-nowrap shrink-0"
+            >
+              <img
+                src="/assets/template/watermark_logo.png"
+                alt="MQC"
+                className="w-7 h-7 object-contain shrink-0"
+              />
+              <span>MQC Certify</span>
+            </button>
+            <span className="hidden sm:inline-flex items-center px-2.5 py-0.5 text-[11px] font-semibold text-mqc-800 bg-mqc-50 border border-mqc-200 rounded-lg whitespace-nowrap truncate max-w-[190px]">
+              {isPusat ? 'Admin Pusat' : `Regional ${portalSession.regionalCode}`}
+            </span>
+          </div>
+
+          {/* Zone 2: Desktop Navigation Links */}
+          <nav
+            aria-label="Navigasi Utama"
+            className="hidden md:flex items-center gap-6 text-sm font-medium"
+          >
+            <button
+              type="button"
+              onClick={() => setActiveTab('dashboard')}
+              className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'dashboard'
+                  ? 'border-mqc-600 text-mqc-900 font-semibold'
+                  : 'border-transparent text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              Dashboard
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('generator')}
+              className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'generator'
+                  ? 'border-mqc-600 text-mqc-900 font-semibold'
+                  : 'border-transparent text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              Generator Sertifikat
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('archive')}
+              className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                activeTab === 'archive'
+                  ? 'border-mqc-600 text-mqc-900 font-semibold'
+                  : 'border-transparent text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              Database Mualaf ({roleScopedCertificatesCount})
+            </button>
+            {isPusat && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('regionals')}
+                className={`py-4 border-b-2 transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                  activeTab === 'regionals'
+                    ? 'border-mqc-600 text-mqc-900 font-semibold'
+                    : 'border-transparent text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                Master Regional
+              </button>
+            )}
+          </nav>
+
+          {/* Zone 3: Primary Action + Portal Switch */}
+          <div className="flex items-center gap-2 shrink-0">
+            {activeTab === 'generator' ? (
+              <button
+                type="button"
+                disabled={isGeneratingCurrentPdf}
+                onClick={handleDownloadCurrentPdf}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              >
+                {isGeneratingCurrentPdf ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                Download PDF
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  handleResetForm();
+                  setActiveTab('generator');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl transition-colors whitespace-nowrap shrink-0"
+              >
+                <FilePlus2 className="w-3.5 h-3.5" />
+                Buat Sertifikat
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handlePortalLogout}
+              title="Keluar / Ganti Portal"
+              aria-label="Keluar atau ganti portal"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 min-h-[38px] text-xs font-medium text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Portal</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Viewport */}
+      <main
+        className={`flex-1 max-w-[1440px] w-full mx-auto px-3.5 sm:px-6 pt-4 sm:pt-6 pb-24 md:pb-8 print:p-0 print:m-0 print:max-w-none ${
+          reprintRecord ? 'no-print' : ''
+        }`}
+      >
+        {activeTab === 'dashboard' && (
+          <DashboardView
+            portalSession={portalSession}
+            certificates={db.certificates}
+            regionals={db.regionals}
+            lastGlobalCounter={db.lastGlobalCounter}
+            sheetsConnected={sheetsConnected}
+            sheetsTitle={sheetsConfig.spreadsheetTitle}
+            dataSheetName={sheetsConfig.dataSheetName || DEFAULT_DATA_SHEET_NAME}
+            lastSyncedAt={sheetsConfig.lastSyncedAt}
+            isSyncingSheets={isSyncingSheets}
+            onSyncSheetsNow={() => void handlePullFromSheets(undefined, false)}
+            onGoToGenerator={() => {
+              handleResetForm();
+              setActiveTab('generator');
+            }}
+            onGoToArchive={() => setActiveTab('archive')}
+            onOpenSheetsModal={() => setShowSheetsModal(true)}
+            onDownloadCertificatePdf={handleDownloadCertificatePdf}
+            downloadingId={pdfExportJob?.id ?? null}
+          />
+        )}
+
+        {activeTab === 'generator' && (
+          <GeneratorView
+            formData={formData}
+            onChange={setFormData}
+            regionals={db.regionals}
+            lockedRegionalCode={lockedRegionalCode}
+            lastGlobalCounter={db.lastGlobalCounter}
+            editingCertId={editingCertId}
+            editingRegNumber={editingRegNumber}
+            onCancelEdit={handleResetForm}
+            onSaveCertificate={handleSaveCertificate}
+            onRequestDriveUpload={handleRequestDriveUpload}
+            onRequestWhatsAppNotif={handleRequestGeneratorWhatsAppNotif}
+            onResetForm={handleResetForm}
+            onPrintOnly={triggerPrint}
+            onDownloadCurrentPdf={handleDownloadCurrentPdf}
+            isGeneratingPdf={isGeneratingCurrentPdf}
+            isUploadingDrive={isUploadingDrive}
+            driveUserEmail={driveAuthState.user?.email ?? null}
+            driveHasToken={driveAuthState.hasAccessToken}
+            isSigningInDrive={isSigningInDrive}
+            onSignInDrive={handleSignInDrive}
+            onSignOutDrive={handleSignOutDrive}
+            attachments={attachments}
+            onChangeAttachments={setAttachments}
+          />
+        )}
+
+        {activeTab === 'archive' && (
+          <ArchiveView
+            portalSession={portalSession}
+            certificates={db.certificates}
+            regionals={db.regionals}
+            sheetsConnected={sheetsConnected}
+            onEditCertificate={handleEditCertificate}
+            onDownloadCertificatePdf={handleDownloadCertificatePdf}
+            onReprintCertificate={handleReprintCertificate}
+            onDeleteCertificate={handleDeleteCertificate}
+            onExportJson={handleExportJson}
+            onImportJson={handleImportJson}
+            onOpenSheetsModal={() => setShowSheetsModal(true)}
+            onGoToGenerator={() => setActiveTab('generator')}
+            onNotifyAdminWhatsApp={handleNotifyArchiveWhatsApp}
+            downloadingId={pdfExportJob?.id ?? null}
+          />
+        )}
+
+        {activeTab === 'regionals' && isPusat && (
+          <RegionalMasterView
+            regionals={db.regionals}
+            lastGlobalCounter={db.lastGlobalCounter}
+            pusatAccessCode={db.pusatAccessCode || DEFAULT_PUSAT_ACCESS_CODE}
+            sheetsConnected={sheetsConnected}
+            userSheetName={sheetsConfig.userSheetName || DEFAULT_USER_SHEET_NAME}
+            isSyncingSheets={isSyncingSheets}
+            onPullFromSheets={() => void handlePullFromSheets(undefined, false)}
+            onRequestSeedUserSheet={() => requestSeedUserSheetConfirmation()}
+            onOpenSheetsModal={() => setShowSheetsModal(true)}
+            onUpdateGlobalCounter={handleUpdateGlobalCounter}
+            onUpdatePusatAccessCode={handleUpdatePusatAccessCode}
+            onUpdateRegional={handleUpdateRegional}
+            onAddRegional={handleAddRegional}
+            onResetToSeed={handleResetToSeed}
+          />
+        )}
+      </main>
+
+      {/* Mobile Fixed Bottom Thumb Navigation Bar (md:hidden) */}
+      <nav
+        aria-label="Navigasi Mobile"
+        className={`no-print md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-mqc-200/80 grid ${
+          isPusat ? 'grid-cols-4' : 'grid-cols-3'
+        } h-16 px-1`}
+      >
+        <button
+          type="button"
+          onClick={() => setActiveTab('dashboard')}
+          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+            activeTab === 'dashboard' ? 'text-mqc-700 font-semibold' : 'text-slate-500'
+          }`}
+        >
+          <BarChart3 className="w-5 h-5" />
+          <span className="text-[11px] leading-none">Dashboard</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('generator')}
+          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+            activeTab === 'generator' ? 'text-mqc-700 font-semibold' : 'text-slate-500'
+          }`}
+        >
+          <FileEdit className="w-5 h-5" />
+          <span className="text-[11px] leading-none">Generator</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('archive')}
+          className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+            activeTab === 'archive' ? 'text-mqc-700 font-semibold' : 'text-slate-500'
+          }`}
+        >
+          <Database className="w-5 h-5" />
+          <span className="text-[11px] leading-none tabular-nums">
+            Database ({roleScopedCertificatesCount})
+          </span>
+        </button>
+
+        {isPusat && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('regionals')}
+            className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
+              activeTab === 'regionals' ? 'text-mqc-700 font-semibold' : 'text-slate-500'
+            }`}
+          >
+            <Building2 className="w-5 h-5" />
+            <span className="text-[11px] leading-none">Regional</span>
+          </button>
+        )}
+      </nav>
+
+      {/* Mandatory Confirmation Modal before Creating Folder & Uploading Files to Google Drive */}
+      {pendingDriveConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="no-print fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/45 backdrop-blur-[2px] p-0 sm:p-4"
+        >
+          <div className="w-full sm:max-w-lg bg-white border border-slate-200 rounded-t-3xl sm:rounded-2xl shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+              <div className="flex items-center gap-2.5">
+                <span className="w-9 h-9 rounded-xl bg-mqc-50 text-mqc-700 flex items-center justify-center shrink-0">
+                  <FolderPlus className="w-4 h-4" />
+                </span>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    Konfirmasi Unggah ke Google Drive
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Tinjau folder dan daftar file sebelum dikirim ke Google Drive
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isUploadingDrive}
+                onClick={() => setPendingDriveConfirm(null)}
+                aria-label="Tutup dialog"
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-xl disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3.5 bg-mqc-50/80 border border-mqc-200/80 rounded-2xl space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Folder Induk Tujuan:</span>
+                  <a
+                    href={MQC_DRIVE_PARENT_FOLDER_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold text-mqc-800 hover:underline"
+                  >
+                    SERTIFIKAT MUALAF MQC / 2026
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Folder Baru yang Dibuat:</span>
+                  <span className="font-mono font-bold text-mqc-900 break-all text-right">
+                    {pendingDriveConfirm.folderName}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Nama Mualaf:</span>
+                  <span className="font-bold text-slate-900 uppercase text-right">
+                    {pendingDriveConfirm.birthName}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="font-semibold text-slate-800">
+                  File yang akan diunggah ({pendingFilesList.length} file):
+                </div>
+                {pendingFilesList.length === 0 ? (
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-slate-600">
+                    Tidak ada file dipilih — hanya akan membuat folder kosong di Google Drive.
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white">
+                    {pendingFilesList.map((f) => (
+                      <li
+                        key={`${f.label}-${f.name}`}
+                        className="px-3 py-2 flex items-center justify-between gap-3"
+                      >
+                        <span className="font-semibold text-mqc-800 shrink-0">{f.label}</span>
+                        <span className="text-slate-600 truncate font-mono text-[11px]">
+                          {f.name}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {!driveAuthState.hasAccessToken && (
+                <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl space-y-2.5">
+                  <div className="text-amber-950 font-medium">
+                    Anda belum masuk dengan akun Google pada sesi ini. Masuk terlebih dahulu agar
+                    folder dan lampiran dapat dibuat di Google Drive Anda:
+                  </div>
+                  <GoogleSignInButton
+                    onClick={() => void handleSignInDrive()}
+                    loading={isSigningInDrive}
+                    className="w-full"
+                  />
+                </div>
+              )}
+
+              {driveUploadProgress && (
+                <div className="flex items-center gap-2.5 p-3 bg-mqc-50 border border-mqc-200 rounded-xl text-mqc-900 font-medium">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0 text-mqc-700" />
+                  <span>{driveUploadProgress}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-4 border-t border-slate-200 bg-slate-50/70 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isUploadingDrive}
+                onClick={() => setPendingDriveConfirm(null)}
+                className="px-4 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isUploadingDrive || !driveAuthState.hasAccessToken}
+                onClick={() => void handleConfirmDriveUpload()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl transition-colors disabled:opacity-50"
+              >
+                {isUploadingDrive ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <CloudUpload className="w-4 h-4" />
+                )}
+                {isUploadingDrive ? 'Mengunggah...' : 'Konfirmasi & Unggah ke Drive'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Off-screen Print-Only Target when printing directly from Database Mualaf */}
+      {reprintRecord && (
+        <div className="hidden print:block print-only-container">
+          <CertificatePreview
+            data={reprintRecord}
+            registrationNumber={reprintRecord.registrationNumber}
+            id="printable-certificate"
+          />
+        </div>
+      )}
+
+      {/* Off-screen Unscaled 1:1 210x330mm Target for Crisp Client-Side PDF Download & Drive Upload */}
+      {pdfExportJob && (
+        <div
+          ref={pdfExportRef}
+          aria-hidden="true"
+          className="no-print"
+          style={{
+            position: 'fixed',
+            left: '-10000px',
+            top: 0,
+            width: '210mm',
+            height: '330mm',
+            pointerEvents: 'none',
+            zIndex: -1,
+            backgroundColor: '#ffffff',
+          }}
+        >
+          <CertificatePreview
+            data={pdfExportJob.data}
+            registrationNumber={pdfExportJob.registrationNumber}
+            id="pdf-export-target"
+          />
+        </div>
+      )}
+
+      {sharedOverlays}
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "MQC Certify",
+  "description": "Sistem Manajemen & Generator Sertifikat Mualaf — Yayasan Mualaf Quran Center Indonesia",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
