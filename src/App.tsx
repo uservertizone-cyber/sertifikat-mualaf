@@ -19,6 +19,7 @@ import {
 import { ArchiveView } from './components/ArchiveView';
 import { CertificatePreview } from './components/CertificatePreview';
 import { DashboardView } from './components/DashboardView';
+import type { DuplicateResolvePayload } from './components/DuplicateCleanupModal';
 import {
   GeneratorView,
   type DriveDocumentAttachments,
@@ -50,6 +51,7 @@ import {
   appendMualafRowsToGoogleApi,
   DEFAULT_DATA_SHEET_NAME,
   DEFAULT_USER_SHEET_NAME,
+  deleteMualafRowsFromGoogleApi,
   extractSpreadsheetId,
   fetchDataMualafFromGoogleApi,
   fetchPortalUsersFromGoogleApi,
@@ -120,6 +122,13 @@ interface PendingDriveConfirm {
 type PendingSheetsWrite =
   | {
       kind: 'append_mualaf';
+      config: SheetsSyncConfig;
+      records: CertificateRecord[];
+      title: string;
+      description: string;
+    }
+  | {
+      kind: 'delete_mualaf_rows';
       config: SheetsSyncConfig;
       records: CertificateRecord[];
       title: string;
@@ -584,6 +593,22 @@ export default function App() {
     [sheetsConfig]
   );
 
+  const requestDeleteMualafRowsConfirmation = useCallback(
+    (records: CertificateRecord[], overrideConfig?: SheetsSyncConfig) => {
+      const cfg = overrideConfig ?? sheetsConfig;
+      if (!isSheetsConfigReady(cfg) || cfg.mode !== 'google_api' || records.length === 0) return;
+      const tabName = cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+      setPendingSheetsWrite({
+        kind: 'delete_mualaf_rows',
+        config: cfg,
+        records,
+        title: `Hapus ${records.length} Baris Ganda di Sheet "${tabName}"?`,
+        description: `Tindakan ini akan menghapus permanen ${records.length} baris duplikat pada tab "${tabName}" di Google Sheets agar spreadsheet tetap bersih. Data utama yang dipertahankan tidak akan terhapus.`,
+      });
+    },
+    [sheetsConfig]
+  );
+
   const handleConfirmSheetsWrite = async () => {
     if (!pendingSheetsWrite) return;
     const cfg = pendingSheetsWrite.config;
@@ -591,6 +616,14 @@ export default function App() {
     setIsWritingSheets(true);
     try {
       if (cfg.mode === 'apps_script') {
+        if (pendingSheetsWrite.kind === 'delete_mualaf_rows') {
+          showToast(
+            'error',
+            'Penghapusan baris otomatis hanya tersedia pada mode Google Sheets API.'
+          );
+          setPendingSheetsWrite(null);
+          return;
+        }
         if (pendingSheetsWrite.kind === 'append_mualaf') {
           await pushRowsToGoogleSheets(cfg.webhookUrl, pendingSheetsWrite.records, db.regionals);
           const writtenIds = new Set(pendingSheetsWrite.records.map((r) => r.id));
@@ -650,6 +683,19 @@ export default function App() {
         showToast(
           'success',
           `${res.inserted} data mualaf berhasil masuk ke Google Sheets (${res.updatedRange || res.actualSheetName}).`
+        );
+      } else if (pendingSheetsWrite.kind === 'delete_mualaf_rows') {
+        const res = await deleteMualafRowsFromGoogleApi({
+          accessToken: token,
+          spreadsheetId,
+          sheetName: cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME,
+          targetRecords: pendingSheetsWrite.records,
+        });
+        showToast(
+          'success',
+          res.deletedCount > 0
+            ? `${res.deletedCount} baris ganda berhasil dihapus dari sheet "${res.actualSheetName}".`
+            : `Tidak ditemukan baris ganda tersisa di sheet "${res.actualSheetName}".`
         );
       } else if (pendingSheetsWrite.kind === 'seed_users') {
         const res = await seedUserSheetInGoogleApi({
@@ -1148,6 +1194,42 @@ export default function App() {
     showToast('success', 'Data mualaf telah dihapus dari penyimpanan lokal.');
   };
 
+  const handleResolveDuplicates = (payload: DuplicateResolvePayload) => {
+    const deleteIdSet = new Set(payload.deleteIds);
+    const updatedMap = new Map(payload.updatedRecords.map((r) => [r.id, r]));
+
+    setDb((prev) => ({
+      ...prev,
+      certificates: prev.certificates
+        .filter((c) => !deleteIdSet.has(c.id))
+        .map((c) => updatedMap.get(c.id) ?? c),
+    }));
+
+    if (editingCertId && deleteIdSet.has(editingCertId)) {
+      handleResetForm();
+    }
+
+    const removedCount = payload.deleteIds.length;
+    const mergedCount = payload.updatedRecords.length;
+    showToast(
+      'success',
+      mergedCount > 0
+        ? `Berhasil menggabungkan ${mergedCount} kelompok dan menghapus ${removedCount} data ganda.`
+        : `Berhasil menghapus ${removedCount} data ganda dari Database Mualaf.`
+    );
+
+    if (
+      payload.alsoDeleteInSheets &&
+      sheetsConfig.mode === 'google_api' &&
+      isSheetsConfigReady(sheetsConfig)
+    ) {
+      const sheetDuplicates = payload.deletedRecords.filter((r) => r.source === 'sheet');
+      if (sheetDuplicates.length > 0) {
+        requestDeleteMualafRowsConfirmation(sheetDuplicates);
+      }
+    }
+  };
+
   const handleExportJson = () => {
     exportDatabaseJson(db);
     showToast('success', 'Backup database JSON berhasil diunduh.');
@@ -1326,7 +1408,8 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-600">Tab Sheet Tujuan:</span>
                   <span className="font-mono font-bold text-mqc-800">
-                    {pendingSheetsWrite.kind === 'append_mualaf'
+                    {pendingSheetsWrite.kind === 'append_mualaf' ||
+                    pendingSheetsWrite.kind === 'delete_mualaf_rows'
                       ? pendingSheetsWrite.config.dataSheetName || DEFAULT_DATA_SHEET_NAME
                       : pendingSheetsWrite.config.userSheetName || DEFAULT_USER_SHEET_NAME}
                   </span>
@@ -1338,6 +1421,34 @@ export default function App() {
                       {pendingSheetsWrite.records.length} baris
                     </span>
                   </div>
+                )}
+                {pendingSheetsWrite.kind === 'delete_mualaf_rows' && (
+                  <>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600">Jumlah Baris Ganda Dihapus:</span>
+                      <span className="font-mono font-bold text-rose-700">
+                        {pendingSheetsWrite.records.length} baris
+                      </span>
+                    </div>
+                    <div className="pt-2 border-t border-mqc-200/70 max-h-28 overflow-y-auto space-y-1">
+                      {pendingSheetsWrite.records.slice(0, 8).map((rec) => (
+                        <div
+                          key={rec.id}
+                          className="flex items-center justify-between gap-2 text-[11px] text-slate-700"
+                        >
+                          <span className="font-semibold uppercase truncate">{rec.birthName}</span>
+                          <span className="font-mono text-slate-500 shrink-0">
+                            {rec.registrationNumber}
+                          </span>
+                        </div>
+                      ))}
+                      {pendingSheetsWrite.records.length > 8 && (
+                        <div className="text-[11px] text-slate-500 italic">
+                          +{pendingSheetsWrite.records.length - 8} baris ganda lainnya
+                        </div>
+                      )}
+                    </div>
+                  </>
                 )}
                 {pendingSheetsWrite.kind === 'upsert_user' && (
                   <div className="flex items-center justify-between gap-2">
@@ -1380,14 +1491,24 @@ export default function App() {
                   (pendingSheetsWrite.config.mode === 'google_api' && !driveAuthState.hasAccessToken)
                 }
                 onClick={() => void handleConfirmSheetsWrite()}
-                className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl transition-colors disabled:opacity-50"
+                className={`inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white rounded-xl transition-colors disabled:opacity-50 ${
+                  pendingSheetsWrite.kind === 'delete_mualaf_rows'
+                    ? 'bg-rose-700 hover:bg-rose-800'
+                    : 'bg-mqc-600 hover:bg-mqc-700'
+                }`}
               >
                 {isWritingSheets ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <Table2 className="w-4 h-4" />
                 )}
-                {isWritingSheets ? 'Menyimpan...' : 'Konfirmasi & Simpan ke Sheets'}
+                {isWritingSheets
+                  ? pendingSheetsWrite.kind === 'delete_mualaf_rows'
+                    ? 'Menghapus...'
+                    : 'Menyimpan...'
+                  : pendingSheetsWrite.kind === 'delete_mualaf_rows'
+                    ? 'Konfirmasi & Hapus di Sheets'
+                    : 'Konfirmasi & Simpan ke Sheets'}
               </button>
             </div>
           </div>
@@ -1662,10 +1783,12 @@ export default function App() {
             certificates={db.certificates}
             regionals={db.regionals}
             sheetsConnected={sheetsConnected}
+            sheetsSupportsDelete={sheetsConnected && sheetsConfig.mode === 'google_api'}
             onEditCertificate={handleEditCertificate}
             onDownloadCertificatePdf={handleDownloadCertificatePdf}
             onReprintCertificate={handleReprintCertificate}
             onDeleteCertificate={handleDeleteCertificate}
+            onResolveDuplicates={handleResolveDuplicates}
             onExportJson={handleExportJson}
             onImportJson={handleImportJson}
             onOpenSheetsModal={() => setShowSheetsModal(true)}

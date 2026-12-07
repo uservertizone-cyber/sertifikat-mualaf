@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpDown,
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
+  CopyCheck,
   Download,
   Edit3,
   ExternalLink,
@@ -30,7 +32,15 @@ import {
   exportCertificatesToCsv,
   formatNationalityLabel,
 } from '../utils/certificateUtils';
+import {
+  analyzeDuplicates,
+  DUPLICATE_REASON_LABELS,
+} from '../utils/duplicateDetection';
 import { CertificatePreview } from './CertificatePreview';
+import {
+  DuplicateCleanupModal,
+  type DuplicateResolvePayload,
+} from './DuplicateCleanupModal';
 
 type SortOption =
   | 'input_newest'
@@ -44,6 +54,7 @@ type SortOption =
 type GenderFilter = 'ALL' | 'Laki-laki' | 'Perempuan' | 'EMPTY';
 type NationalityFilter = 'ALL' | 'WNI' | 'WNA';
 type DriveFilter = 'ALL' | 'UPLOADED' | 'NOT_UPLOADED';
+type DuplicateFilter = 'ALL' | 'DUPLICATES_ONLY';
 type PageSizeOption = 25 | 50 | 100 | 'ALL';
 
 interface ArchiveViewProps {
@@ -51,10 +62,12 @@ interface ArchiveViewProps {
   certificates: CertificateRecord[];
   regionals: Regional[];
   sheetsConnected: boolean;
+  sheetsSupportsDelete: boolean;
   onEditCertificate: (cert: CertificateRecord) => void;
   onDownloadCertificatePdf: (cert: CertificateRecord) => void;
   onReprintCertificate: (cert: CertificateRecord) => void;
   onDeleteCertificate: (id: string) => void;
+  onResolveDuplicates: (payload: DuplicateResolvePayload) => void;
   onExportJson: () => void;
   onImportJson: (jsonText: string) => void;
   onOpenSheetsModal: () => void;
@@ -91,10 +104,12 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
   certificates,
   regionals,
   sheetsConnected,
+  sheetsSupportsDelete,
   onEditCertificate,
   onDownloadCertificatePdf,
   onReprintCertificate,
   onDeleteCertificate,
+  onResolveDuplicates,
   onExportJson,
   onImportJson,
   onOpenSheetsModal,
@@ -111,6 +126,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
   const [genderFilter, setGenderFilter] = useState<GenderFilter>('ALL');
   const [nationalityFilter, setNationalityFilter] = useState<NationalityFilter>('ALL');
   const [driveFilter, setDriveFilter] = useState<DriveFilter>('ALL');
+  const [duplicateFilter, setDuplicateFilter] = useState<DuplicateFilter>('ALL');
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
 
   const [pageSize, setPageSize] = useState<PageSizeOption>(25);
@@ -118,6 +134,8 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
 
   const [pendingDelete, setPendingDelete] = useState<CertificateRecord | null>(null);
   const [previewCert, setPreviewCert] = useState<CertificateRecord | null>(null);
+  const [showDuplicateModal, setShowDuplicateModal] = useState(false);
+  const [focusedDupGroupId, setFocusedDupGroupId] = useState<string | null>(null);
   const [copiedTsv, setCopiedTsv] = useState(false);
   const [copiedRegId, setCopiedRegId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -132,6 +150,11 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     if (isPusat || !portalSession.regionalCode) return certificates;
     return certificates.filter((c) => c.regionalCode === portalSession.regionalCode);
   }, [certificates, isPusat, portalSession.regionalCode]);
+
+  const duplicateAnalysis = useMemo(
+    () => analyzeDuplicates(roleScopedCertificates),
+    [roleScopedCertificates]
+  );
 
   const availableYears = useMemo(() => {
     const years = new Set<string>();
@@ -151,8 +174,17 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     if (genderFilter !== 'ALL') count += 1;
     if (nationalityFilter !== 'ALL') count += 1;
     if (driveFilter !== 'ALL') count += 1;
+    if (duplicateFilter !== 'ALL') count += 1;
     return count;
-  }, [isPusat, regionalFilter, yearFilter, genderFilter, nationalityFilter, driveFilter]);
+  }, [
+    isPusat,
+    regionalFilter,
+    yearFilter,
+    genderFilter,
+    nationalityFilter,
+    driveFilter,
+    duplicateFilter,
+  ]);
 
   const filteredAndSortedCertificates = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -174,6 +206,9 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
       }
       if (driveFilter === 'UPLOADED' && !cert.driveFolderUrl) return false;
       if (driveFilter === 'NOT_UPLOADED' && cert.driveFolderUrl) return false;
+      if (duplicateFilter === 'DUPLICATES_ONLY' && !duplicateAnalysis.recordMetaMap.has(cert.id)) {
+        return false;
+      }
 
       if (!q) return true;
       return (
@@ -241,6 +276,8 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     genderFilter,
     nationalityFilter,
     driveFilter,
+    duplicateFilter,
+    duplicateAnalysis.recordMetaMap,
     searchQuery,
     sortBy,
   ]);
@@ -255,6 +292,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     genderFilter,
     nationalityFilter,
     driveFilter,
+    duplicateFilter,
     sortBy,
     pageSize,
   ]);
@@ -307,7 +345,13 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     setGenderFilter('ALL');
     setNationalityFilter('ALL');
     setDriveFilter('ALL');
+    setDuplicateFilter('ALL');
     setSortBy('input_newest');
+  };
+
+  const openDuplicateModalForGroup = (groupId: string | null = null) => {
+    setFocusedDupGroupId(groupId);
+    setShowDuplicateModal(true);
   };
 
   const handleCopySpreadsheet = async () => {
@@ -494,11 +538,27 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
               </select>
             </div>
 
-            <div className="col-span-2 sm:col-span-4 lg:col-span-1 flex items-end">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Indikasi Duplikasi
+              </label>
+              <select
+                value={duplicateFilter}
+                onChange={(e) => setDuplicateFilter(e.target.value as DuplicateFilter)}
+                className="w-full px-2.5 py-2 min-h-[40px] text-xs bg-white border border-slate-300 rounded-xl"
+              >
+                <option value="ALL">Semua Data</option>
+                <option value="DUPLICATES_ONLY">
+                  Hanya Data Ganda ({duplicateAnalysis.totalInvolvedRows})
+                </option>
+              </select>
+            </div>
+
+            <div className="col-span-2 sm:col-span-4 lg:col-span-5 flex items-end justify-end">
               <button
                 type="button"
                 onClick={handleResetFilters}
-                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-xl transition-colors"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 min-h-[40px] text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-xl transition-colors"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 Reset Filter
@@ -593,10 +653,69 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
               </span>
               <span className="text-slate-300">|</span>
               <span>Drive: {filteredSummary.driveCount}</span>
+              {duplicateAnalysis.groups.length > 0 && (
+                <>
+                  <span className="text-slate-300">|</span>
+                  <button
+                    type="button"
+                    onClick={() => openDuplicateModalForGroup(null)}
+                    className="font-semibold text-rose-700 hover:underline"
+                  >
+                    Duplikat: {duplicateAnalysis.groups.length} grup ({duplicateAnalysis.removableCount} ganda)
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>
       </div>
+
+      {/* Duplicate Detection Alert Banner -> Inspect, Fix, Merge & Delete Duplicates */}
+      {duplicateAnalysis.groups.length > 0 && (
+        <div className="bg-rose-50 border border-rose-200 rounded-2xl px-4 py-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 text-rose-950">
+            <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+            <div className="leading-relaxed">
+              <strong className="font-bold">
+                Indikasi Duplikasi Terdeteksi: {duplicateAnalysis.groups.length} kelompok data
+                ganda
+              </strong>{' '}
+              ({duplicateAnalysis.totalInvolvedRows} baris terlibat,{' '}
+              <strong className="text-rose-800">{duplicateAnalysis.removableCount} baris ganda</strong>{' '}
+              dapat digabung atau dihapus berdasarkan No. Registrasi, NIK/Passport, atau Nama &amp;
+              Tanggal Ikrar yang sama).
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                setDuplicateFilter((prev) =>
+                  prev === 'DUPLICATES_ONLY' ? 'ALL' : 'DUPLICATES_ONLY'
+                )
+              }
+              className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold rounded-xl border transition-colors whitespace-nowrap ${
+                duplicateFilter === 'DUPLICATES_ONLY'
+                  ? 'bg-rose-700 text-white border-rose-700 hover:bg-rose-800'
+                  : 'bg-white text-rose-900 border-rose-300 hover:bg-rose-100/70'
+              }`}
+            >
+              <Filter className="w-3.5 h-3.5" />
+              {duplicateFilter === 'DUPLICATES_ONLY'
+                ? 'Tampilkan Semua Data'
+                : `Lihat Hanya Duplikat (${duplicateAnalysis.totalInvolvedRows})`}
+            </button>
+            <button
+              type="button"
+              onClick={() => openDuplicateModalForGroup(null)}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white bg-rose-700 hover:bg-rose-800 rounded-xl transition-colors whitespace-nowrap"
+            >
+              <CopyCheck className="w-3.5 h-3.5" />
+              Perbaiki &amp; Hapus Data Ganda
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Unsynced Local Records Banner -> 1-click push to Google Sheets Data_Mualaf */}
       {unsyncedLocalRecords.length > 0 && (
@@ -682,11 +801,31 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
           <div className="md:hidden space-y-3">
             {visibleCertificates.map((cert, index) => {
               const isDownloading = downloadingId === cert.id;
+              const dupMeta = duplicateAnalysis.recordMetaMap.get(cert.id);
               return (
                 <div
                   key={cert.id}
-                  className="bg-white border border-slate-200/80 rounded-2xl p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3"
+                  className={`border rounded-2xl p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3 ${
+                    dupMeta
+                      ? 'bg-rose-50/40 border-rose-200'
+                      : 'bg-white border-slate-200/80'
+                  }`}
                 >
+                  {dupMeta && (
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-rose-100/80 border border-rose-200 rounded-xl text-[11px]">
+                      <span className="inline-flex items-center gap-1 font-semibold text-rose-900">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        Duplikat: {dupMeta.reasons.map((r) => DUPLICATE_REASON_LABELS[r]).join(', ')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openDuplicateModalForGroup(dupMeta.groupId)}
+                        className="font-bold text-rose-800 underline underline-offset-2 shrink-0"
+                      >
+                        Perbaiki
+                      </button>
+                    </div>
+                  )}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
@@ -888,8 +1027,16 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
                 <tbody className="divide-y divide-slate-200">
                   {visibleCertificates.map((cert, index) => {
                     const isDownloading = downloadingId === cert.id;
+                    const dupMeta = duplicateAnalysis.recordMetaMap.get(cert.id);
                     return (
-                      <tr key={cert.id} className="hover:bg-mqc-50/40 transition-colors">
+                      <tr
+                        key={cert.id}
+                        className={`transition-colors ${
+                          dupMeta
+                            ? 'bg-rose-50/45 hover:bg-rose-50/80'
+                            : 'hover:bg-mqc-50/40'
+                        }`}
+                      >
                         <td className="py-2.5 px-3 border-r border-slate-100 text-center text-slate-500 font-mono tabular-nums">
                           {pageOffset + index + 1}
                         </td>
@@ -908,6 +1055,19 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
                                 <Copy className="w-3 h-3" />
                               )}
                             </button>
+                            {dupMeta && (
+                              <button
+                                type="button"
+                                onClick={() => openDuplicateModalForGroup(dupMeta.groupId)}
+                                title={`Indikasi Duplikasi (${dupMeta.reasons
+                                  .map((r) => DUPLICATE_REASON_LABELS[r])
+                                  .join(', ')}) — Klik untuk perbaiki atau hapus ganda`}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-sans font-bold text-rose-800 bg-rose-100 hover:bg-rose-200 border border-rose-200 rounded"
+                              >
+                                <AlertTriangle className="w-2.5 h-2.5" />
+                                Duplikat ({dupMeta.groupSize})
+                              </button>
+                            )}
                             {cert.source !== 'sheet' && sheetsConnected && onSyncRecordsToSheets && (
                               <button
                                 type="button"
@@ -1218,6 +1378,20 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {/* Duplicate Review, Merge & Delete Modal */}
+      {showDuplicateModal && (
+        <DuplicateCleanupModal
+          groups={duplicateAnalysis.groups}
+          focusedGroupId={focusedDupGroupId}
+          sheetsSupportsDelete={sheetsSupportsDelete}
+          onEditCertificate={onEditCertificate}
+          onResolveDuplicates={onResolveDuplicates}
+          onClose={() => {
+            setShowDuplicateModal(false);
+            setFocusedDupGroupId(null);
+          }}
+        />
       )}
     </div>
   );

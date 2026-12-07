@@ -850,6 +850,146 @@ export async function appendMualafRowsToGoogleApi(params: {
   };
 }
 
+export async function deleteMualafRowsFromGoogleApi(params: {
+  accessToken: string;
+  spreadsheetId: string;
+  sheetName?: string;
+  targetRecords: CertificateRecord[];
+}): Promise<{ deletedCount: number; actualSheetName: string }> {
+  const {
+    accessToken,
+    spreadsheetId,
+    sheetName = DEFAULT_DATA_SHEET_NAME,
+    targetRecords,
+  } = params;
+
+  if (targetRecords.length === 0) {
+    return { deletedCount: 0, actualSheetName: sheetName };
+  }
+
+  // Fetch sheetId (integer grid ID) & sheet title
+  const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}?fields=sheets.properties(sheetId,title)`;
+  const metaData = await sheetsFetchJson<{
+    sheets?: { properties?: { sheetId?: number; title?: string } }[];
+  }>(metaUrl, accessToken);
+
+  const matchedSheet = (metaData.sheets ?? []).find(
+    (s) => s.properties?.title?.trim().toLowerCase() === sheetName.trim().toLowerCase()
+  );
+  if (!matchedSheet?.properties || typeof matchedSheet.properties.sheetId !== 'number') {
+    throw new Error(`Tab "${sheetName}" tidak ditemukan di Google Sheets.`);
+  }
+
+  const actualSheetName = matchedSheet.properties.title || sheetName;
+  const sheetId = matchedSheet.properties.sheetId;
+
+  // Read live rows to safely verify row indices before deleting
+  const valuesUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}/values/${encodeURIComponent(`'${actualSheetName}'!A1:AZ5000`)}`;
+  const valuesRes = await sheetsFetchJson<{ values?: string[][] }>(valuesUrl, accessToken);
+  const allRows = valuesRes.values ?? [];
+  if (allRows.length < 2) {
+    return { deletedCount: 0, actualSheetName };
+  }
+
+  const headerRowIdx = detectDataHeaderRowIndex(allRows);
+  const headers = allRows[headerRowIdx].map((h) => normalizeHeader(String(h ?? '')));
+  const findCol = (patterns: RegExp[]): number => {
+    for (const pat of patterns) {
+      const idx = headers.findIndex((h) => pat.test(h));
+      if (idx !== -1) return idx;
+    }
+    return -1;
+  };
+
+  const regCol = findCol([
+    /no.*reg/,
+    /nomor.*reg/,
+    /no.*surat/,
+    /nomor.*surat/,
+    /no.*sertifikat/,
+    /nomor.*sertifikat/,
+    /registration/,
+  ]);
+  const nameCol = findCol([/nama.*lahir/, /nama.*mualaf/, /nama.*lengkap/, /birth.*name/, /^nama$/]);
+
+  const norm = (s: string) => (s || '').trim().toUpperCase().replace(/\s+/g, ' ');
+  const rowMatchesRecord = (rowIdx: number, rec: CertificateRecord): boolean => {
+    const row = allRows[rowIdx];
+    if (!row) return false;
+    const sheetReg = regCol >= 0 ? norm(String(row[regCol] ?? '')) : '';
+    const sheetNameVal = nameCol >= 0 ? norm(String(row[nameCol] ?? '')) : '';
+    const targetReg = norm(rec.registrationNumber);
+    const targetName = norm(rec.birthName);
+    if (regCol >= 0 && nameCol >= 0) {
+      return sheetReg === targetReg && sheetNameVal === targetName;
+    }
+    if (regCol >= 0) return sheetReg === targetReg;
+    if (nameCol >= 0) return sheetNameVal === targetName;
+    return false;
+  };
+
+  const zeroBasedRowsToDelete = new Set<number>();
+
+  for (const target of targetRecords) {
+    // 1. Prefer exact row number encoded in sheet-r{1-based-row}-... ID when still verified
+    const rowMatch = /^sheet-r(\d+)-/i.exec(target.id);
+    if (rowMatch) {
+      const candidateZeroIdx = Number(rowMatch[1]) - 1;
+      if (
+        candidateZeroIdx > headerRowIdx &&
+        candidateZeroIdx < allRows.length &&
+        !zeroBasedRowsToDelete.has(candidateZeroIdx) &&
+        rowMatchesRecord(candidateZeroIdx, target)
+      ) {
+        zeroBasedRowsToDelete.add(candidateZeroIdx);
+        continue;
+      }
+    }
+
+    // 2. Fallback: find matching row scanning from bottom to top (preserve earlier original row)
+    for (let i = allRows.length - 1; i > headerRowIdx; i -= 1) {
+      if (zeroBasedRowsToDelete.has(i)) continue;
+      if (rowMatchesRecord(i, target)) {
+        zeroBasedRowsToDelete.add(i);
+        break;
+      }
+    }
+  }
+
+  if (zeroBasedRowsToDelete.size === 0) {
+    return { deletedCount: 0, actualSheetName };
+  }
+
+  // CRITICAL: Sort descending so deleting lower rows never shifts earlier row indices
+  const sortedDesc = Array.from(zeroBasedRowsToDelete).sort((a, b) => b - a);
+  const requests = sortedDesc.map((rowIndex) => ({
+    deleteDimension: {
+      range: {
+        sheetId,
+        dimension: 'ROWS',
+        startIndex: rowIndex,
+        endIndex: rowIndex + 1,
+      },
+    },
+  }));
+
+  const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}:batchUpdate`;
+
+  await sheetsFetchJson(batchUrl, accessToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requests }),
+  });
+
+  return { deletedCount: sortedDesc.length, actualSheetName };
+}
+
 export async function seedUserSheetInGoogleApi(params: {
   accessToken: string;
   spreadsheetId: string;
