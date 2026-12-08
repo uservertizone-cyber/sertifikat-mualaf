@@ -36,9 +36,12 @@ import {
 } from './data/seedRegionals';
 import {
   buildDriveFolderName,
+  discoverMqcSpreadsheetsInDrive,
   findOrCreateMualafDriveFolder,
   getDriveAuthState,
   getInMemoryDriveToken,
+  listMqcDriveArchiveItems,
+  matchCertificatesWithDriveItems,
   MQC_DRIVE_PARENT_FOLDER_ID,
   MQC_DRIVE_PARENT_FOLDER_URL,
   signInWithGoogleDrive,
@@ -46,6 +49,7 @@ import {
   subscribeDriveAuth,
   UnauthorizedDomainError,
   uploadBlobToDriveFolder,
+  type DriveSpreadsheetCandidate,
 } from './services/googleDrive';
 import {
   appendMualafRowsToGoogleApi,
@@ -60,6 +64,7 @@ import {
   seedUserSheetInGoogleApi,
   upsertUserRowInGoogleApi,
 } from './services/googleSheets';
+import { getDeploymentLockedSheetsConfig } from './config/sheetsDefaults';
 import {
   clearDraftForm,
   exportDatabaseJson,
@@ -72,6 +77,7 @@ import {
   saveDraftForm,
   savePortalSession,
   saveSheetsConfig,
+  wasLoadedFromAutoLockLink,
 } from './storage/mqcStorage';
 import type {
   CertificateFormData,
@@ -157,10 +163,7 @@ const EMPTY_ATTACHMENTS: DriveDocumentAttachments = {
 };
 
 function isSheetsConfigReady(cfg: SheetsSyncConfig): boolean {
-  if (cfg.mode === 'apps_script') {
-    return Boolean(cfg.webhookUrl.trim());
-  }
-  return Boolean(extractSpreadsheetId(cfg.spreadsheetId));
+  return Boolean(cfg.webhookUrl.trim() || extractSpreadsheetId(cfg.spreadsheetId));
 }
 
 export default function App() {
@@ -171,6 +174,7 @@ export default function App() {
   const [sheetsConfig, setSheetsConfig] = useState<SheetsSyncConfig>(() => loadSheetsConfig());
   const [showSheetsModal, setShowSheetsModal] = useState(false);
   const [isSyncingSheets, setIsSyncingSheets] = useState(false);
+  const [isMatchingDriveLinks, setIsMatchingDriveLinks] = useState(false);
   const [pendingSheetsWrite, setPendingSheetsWrite] = useState<PendingSheetsWrite | null>(null);
   const [isWritingSheets, setIsWritingSheets] = useState(false);
   const [pendingWaNotif, setPendingWaNotif] = useState<AdminWaNotificationPayload | null>(null);
@@ -218,10 +222,25 @@ export default function App() {
   const pdfExportRef = useRef<HTMLDivElement | null>(null);
   const driveBlobResolverRef = useRef<((blob: Blob | null) => void) | null>(null);
   const hasAutoPulledRef = useRef(false);
+  const hasAutoPulledPublicRef = useRef(false);
+
+  const isDeploymentLocked = useMemo(
+    () => getDeploymentLockedSheetsConfig().isDeploymentLocked,
+    []
+  );
 
   const showToast = useCallback((type: 'success' | 'error', message: string) => {
     setToast({ type, message });
   }, []);
+
+  useEffect(() => {
+    if (wasLoadedFromAutoLockLink()) {
+      showToast(
+        'success',
+        'Database Google Spreadsheet & Apps Script otomatis terkunci untuk perangkat ini.'
+      );
+    }
+  }, [showToast]);
 
   useEffect(() => {
     const unsub = subscribeDriveAuth(() => {
@@ -408,7 +427,7 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Read-only pull from Google Sheets (Data_Mualaf + User tabs)
+  // Read-only pull from Google Sheets (Data_Mualaf + User tabs + automatic Drive link matching)
   const handlePullFromSheets = useCallback(
     async (overrideConfig?: SheetsSyncConfig, silentIfNoToken = false) => {
       const cfg = overrideConfig ?? sheetsConfig;
@@ -419,36 +438,126 @@ export default function App() {
         return;
       }
 
+      const hasWebhook = Boolean(cfg.webhookUrl.trim());
+      const extractedSheetId = extractSpreadsheetId(cfg.spreadsheetId);
+      const useAppsScript =
+        (cfg.mode === 'apps_script' && hasWebhook) || (!extractedSheetId && hasWebhook);
+
       setIsSyncingSheets(true);
       try {
-        if (cfg.mode === 'apps_script') {
-          const pulled = await fetchAllFromAppsScript(cfg.webhookUrl);
-          setDb((prev) => mergeSyncedSheetData(prev, pulled.records, pulled.users));
-          const updatedCfg: SheetsSyncConfig = {
-            ...cfg,
-            spreadsheetTitle: pulled.title || cfg.spreadsheetTitle,
-            lastSyncedAt: new Date().toISOString(),
-          };
-          setSheetsConfig(updatedCfg);
-          saveSheetsConfig(updatedCfg);
-          showToast(
-            'success',
-            `Sinkronisasi berhasil: ${pulled.records.length} data dari ${cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME} & ${pulled.users.length} akun dari ${cfg.userSheetName || DEFAULT_USER_SHEET_NAME}.`
-          );
-          return;
+        const dataTab = cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+        const userTab = cfg.userSheetName || DEFAULT_USER_SHEET_NAME;
+
+        if (useAppsScript) {
+          let appsScriptError: Error | null = null;
+          try {
+            const pulled = await fetchAllFromAppsScript(cfg.webhookUrl);
+            if (pulled.records.length > 0 || !extractedSheetId) {
+              setDb((prev) => mergeSyncedSheetData(prev, pulled.records, pulled.users));
+              const updatedCfg: SheetsSyncConfig = {
+                ...cfg,
+                mode: 'apps_script',
+                spreadsheetId: pulled.spreadsheetId || cfg.spreadsheetId,
+                spreadsheetTitle: pulled.title || cfg.spreadsheetTitle,
+                dataSheetName: pulled.dataSheetName || cfg.dataSheetName,
+                userSheetName: pulled.userSheetName || cfg.userSheetName,
+                lastSyncedAt: new Date().toISOString(),
+              };
+              setSheetsConfig(updatedCfg);
+              saveSheetsConfig(updatedCfg);
+              if (pulled.records.length === 0) {
+                showToast(
+                  'error',
+                  `Tab "${updatedCfg.dataSheetName || DEFAULT_DATA_SHEET_NAME}" terbaca (${pulled.rawRowCount} baris mentah), namun 0 data mualaf terdeteksi. Pastikan baris header memiliki kolom Nama / No. Registrasi dan perbarui kode Apps Script 2 Arah.`
+                );
+              } else {
+                const driveExtra =
+                  pulled.matchedDriveCount > 0
+                    ? ` · ${pulled.matchedDriveCount} link Drive cocok`
+                    : '';
+                showToast(
+                  'success',
+                  `Sinkronisasi berhasil: ${pulled.records.length} data dari ${updatedCfg.dataSheetName || DEFAULT_DATA_SHEET_NAME} & ${pulled.users.length} akun dari ${updatedCfg.userSheetName || DEFAULT_USER_SHEET_NAME}${driveExtra}.`
+                );
+              }
+              return;
+            }
+            appsScriptError = new Error(
+              `Apps Script mengembalikan 0 data mualaf dari tab "${pulled.dataSheetName || dataTab}". Mencoba tarik langsung dari Spreadsheet ID...`
+            );
+          } catch (err) {
+            appsScriptError = err instanceof Error ? err : new Error('Gagal menarik dari Apps Script.');
+          }
+
+          // Fallback automatically if a Spreadsheet ID is also configured
+          if (extractedSheetId) {
+            const pub = await fetchPublicMualafAndUsersFallback(
+              extractedSheetId,
+              dataTab,
+              userTab
+            );
+            if (pub.reachable && pub.records.length > 0) {
+              setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users));
+              const updatedCfg: SheetsSyncConfig = {
+                ...cfg,
+                spreadsheetId: extractedSheetId,
+                dataSheetName: pub.actualSheetName || dataTab,
+                lastSyncedAt: new Date().toISOString(),
+              };
+              setSheetsConfig(updatedCfg);
+              saveSheetsConfig(updatedCfg);
+              showToast(
+                'success',
+                `Berhasil tarik ${pub.records.length} data dari Spreadsheet (${pub.actualSheetName || dataTab}) melalui mode baca langsung.`
+              );
+              return;
+            }
+          }
+
+          if (appsScriptError) {
+            throw appsScriptError;
+          }
         }
 
-        const spreadsheetId = extractSpreadsheetId(cfg.spreadsheetId);
+        const spreadsheetId = extractedSheetId;
         if (!spreadsheetId) {
           throw new Error('ID Google Spreadsheet belum valid.');
         }
 
-        const dataTab = cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
-        const userTab = cfg.userSheetName || DEFAULT_USER_SHEET_NAME;
+        const tryPublicCsvFallback = async (authReason?: string): Promise<boolean> => {
+          const pub = await fetchPublicMualafAndUsersFallback(spreadsheetId, dataTab, userTab);
+          if (!pub.reachable) return false;
+          setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users));
+          const updatedCfg: SheetsSyncConfig = {
+            ...cfg,
+            spreadsheetId,
+            dataSheetName: pub.actualSheetName || dataTab,
+            userSheetName: userTab,
+            lastSyncedAt: new Date().toISOString(),
+          };
+          setSheetsConfig(updatedCfg);
+          saveSheetsConfig(updatedCfg);
+          if (pub.records.length === 0) {
+            showToast(
+              'error',
+              `Spreadsheet dapat diakses publik, tetapi 0 data mualaf terdeteksi di tab "${pub.actualSheetName || dataTab}". Periksa nama tab di Pengaturan Sheets atau masuk dengan akun Google agar semua tab dapat dipindai.`
+            );
+          } else {
+            const suffix = authReason ? ` (${authReason})` : ' (Mode Baca Publik)';
+            showToast(
+              'success',
+              `Berhasil tarik ${pub.records.length} data & ${pub.users.length} akun dari "${pub.actualSheetName || dataTab}"${suffix}.`
+            );
+          }
+          return true;
+        };
 
         let token = getInMemoryDriveToken();
         if (!token) {
-          if (silentIfNoToken) return;
+          if (silentIfNoToken) {
+            await tryPublicCsvFallback();
+            return;
+          }
           try {
             const authRes = await signInWithGoogleDrive();
             setUnauthorizedDomainHost(null);
@@ -457,27 +566,16 @@ export default function App() {
           } catch (authErr) {
             if (authErr instanceof UnauthorizedDomainError) {
               setUnauthorizedDomainHost(authErr.hostname);
-              // Automatic fallback: attempt public read-only CSV fetch (works on Vercel if sheet is viewable by link)
-              const pub = await fetchPublicMualafAndUsersFallback(spreadsheetId, dataTab, userTab);
-              if (pub.reachable) {
-                setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users));
-                const updatedCfg: SheetsSyncConfig = {
-                  ...cfg,
-                  spreadsheetId,
-                  dataSheetName: dataTab,
-                  userSheetName: userTab,
-                  lastSyncedAt: new Date().toISOString(),
-                };
-                setSheetsConfig(updatedCfg);
-                saveSheetsConfig(updatedCfg);
-                showToast(
-                  'success',
-                  `Berhasil tarik ${pub.records.length} data & ${pub.users.length} akun (Mode Baca Publik). Untuk tulis otomatis/Drive di Vercel, tambahkan "${authErr.hostname}" di Firebase Console atau pakai Apps Script.`
-                );
-                return;
-              }
+              const ok = await tryPublicCsvFallback(
+                `Mode Baca Publik · tambahkan "${authErr.hostname}" di Firebase Console untuk tulis otomatis`
+              );
+              if (ok) return;
               setShowSheetsModal(true);
+              throw authErr;
             }
+            // Even if OAuth popup was cancelled/blocked/failed, attempt public CSV fallback for read-only pull!
+            const ok = await tryPublicCsvFallback('Mode Baca Publik');
+            if (ok) return;
             throw authErr;
           }
         }
@@ -488,10 +586,34 @@ export default function App() {
           fetchPortalUsersFromGoogleApi(token, spreadsheetId, userTab),
         ]);
 
-        setDb((prev) => mergeSyncedSheetData(prev, mualafRes.records, userRes.users));
+        // Also enrich missing Drive links from the MQC Google Drive archive folder by Nama & No. Sertifikat
+        let enrichedRecords = mualafRes.records;
+        let autoMatchedDriveCount = 0;
+        if (enrichedRecords.some((r) => !r.driveFolderUrl)) {
+          try {
+            const driveItems = await listMqcDriveArchiveItems(token, MQC_DRIVE_PARENT_FOLDER_ID);
+            const driveMap = matchCertificatesWithDriveItems(enrichedRecords, driveItems);
+            enrichedRecords = enrichedRecords.map((rec) => {
+              if (rec.driveFolderUrl) return rec;
+              const found = driveMap.get(rec.id);
+              if (!found) return rec;
+              autoMatchedDriveCount += 1;
+              return {
+                ...rec,
+                driveFolderId: found.id,
+                driveFolderUrl: found.webViewLink,
+              };
+            });
+          } catch {
+            // Non-blocking: continue even if Drive archive scan cannot run
+          }
+        }
+
+        setDb((prev) => mergeSyncedSheetData(prev, enrichedRecords, userRes.users));
 
         const updatedCfg: SheetsSyncConfig = {
           ...cfg,
+          mode: hasWebhook && cfg.mode === 'apps_script' ? 'apps_script' : 'google_api',
           spreadsheetId,
           spreadsheetTitle: meta.title || cfg.spreadsheetTitle,
           dataSheetName: mualafRes.actualSheetName || dataTab,
@@ -501,13 +623,23 @@ export default function App() {
         setSheetsConfig(updatedCfg);
         saveSheetsConfig(updatedCfg);
 
-        const userInfo = userRes.exists
-          ? `${userRes.users.length} akun dari tab ${updatedCfg.userSheetName}`
-          : `tab ${updatedCfg.userSheetName} belum dibuat`;
-        showToast(
-          'success',
-          `Berhasil tarik ${mualafRes.records.length} data dari ${updatedCfg.dataSheetName} (${userInfo}).`
-        );
+        if (enrichedRecords.length === 0) {
+          const tabsList = mualafRes.allSheetNames.join(', ');
+          showToast(
+            'error',
+            `Terhubung ke "${meta.title}", tetapi 0 data mualaf terdeteksi (tab dipindai: ${tabsList || updatedCfg.dataSheetName}, baris mentah: ${mualafRes.rawRowCount}). Periksa nama tab dan judul kolom di Spreadsheet.`
+          );
+        } else {
+          const userInfo = userRes.exists
+            ? `${userRes.users.length} akun dari tab ${updatedCfg.userSheetName}`
+            : `tab ${updatedCfg.userSheetName} belum dibuat`;
+          const driveInfo =
+            autoMatchedDriveCount > 0 ? ` · ${autoMatchedDriveCount} link Drive dicocokkan` : '';
+          showToast(
+            'success',
+            `Berhasil tarik ${enrichedRecords.length} data dari ${updatedCfg.dataSheetName} (${userInfo}${driveInfo}).`
+          );
+        }
       } catch (err) {
         if (!silentIfNoToken) {
           const msg =
@@ -521,14 +653,192 @@ export default function App() {
     [sheetsConfig, showToast]
   );
 
-  // Auto-pull live Data_Mualaf & User once when ready (Apps Script immediately, or Google API if signed in)
+  const handleAutoDiscoverDatabase = useCallback(async (): Promise<DriveSpreadsheetCandidate[]> => {
+    let token = getInMemoryDriveToken();
+    if (!token) {
+      const authRes = await signInWithGoogleDrive();
+      setUnauthorizedDomainHost(null);
+      setDriveAuthState(getDriveAuthState());
+      token = authRes.accessToken;
+    }
+    return discoverMqcSpreadsheetsInDrive(token, MQC_DRIVE_PARENT_FOLDER_ID);
+  }, []);
+
+  const handleAutoMatchDriveLinks = useCallback(async () => {
+    setIsMatchingDriveLinks(true);
+    try {
+      let token = getInMemoryDriveToken();
+      if (!token) {
+        try {
+          const authRes = await signInWithGoogleDrive();
+          setUnauthorizedDomainHost(null);
+          setDriveAuthState(getDriveAuthState());
+          token = authRes.accessToken;
+        } catch (authErr) {
+          if (authErr instanceof UnauthorizedDomainError) {
+            setUnauthorizedDomainHost(authErr.hostname);
+            setShowSheetsModal(true);
+          }
+          throw authErr;
+        }
+      }
+
+      const items = await listMqcDriveArchiveItems(token, MQC_DRIVE_PARENT_FOLDER_ID);
+      if (items.length === 0) {
+        showToast(
+          'error',
+          'Tidak ditemukan folder atau file di folder Google Drive MQC. Pastikan akun Google Anda memiliki akses ke folder arsip.'
+        );
+        return;
+      }
+
+      const matchedMap = matchCertificatesWithDriveItems(db.certificates, items);
+      let newlyLinked = 0;
+      setDb((prev) => ({
+        ...prev,
+        certificates: prev.certificates.map((cert) => {
+          const hit = matchedMap.get(cert.id);
+          if (!hit) return cert;
+          if (cert.driveFolderUrl === hit.webViewLink) return cert;
+          newlyLinked += 1;
+          return {
+            ...cert,
+            driveFolderId: hit.id,
+            driveFolderUrl: hit.webViewLink,
+          };
+        }),
+      }));
+
+      if (newlyLinked > 0) {
+        showToast(
+          'success',
+          `Berhasil mencocokkan ${newlyLinked} link Google Drive berdasarkan Nama & No. Sertifikat (dari ${items.length} berkas Drive).`
+        );
+      } else if (matchedMap.size > 0) {
+        showToast(
+          'success',
+          `Semua ${matchedMap.size} link Google Drive yang cocok sudah terpasang di Database Mualaf.`
+        );
+      } else {
+        showToast(
+          'error',
+          `Dipindai ${items.length} berkas di folder Drive MQC, namun belum ada nama/no. sertifikat yang cocok otomatis. Anda dapat menempel link manual di tombol "Link" pada tiap baris.`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mencocokkan link Google Drive.';
+      showToast('error', msg);
+    } finally {
+      setIsMatchingDriveLinks(false);
+    }
+  }, [db.certificates, showToast]);
+
+  const handleUpdateCertificateDriveUrl = useCallback(
+    (certId: string, driveUrl: string) => {
+      const clean = driveUrl.trim();
+      setDb((prev) => ({
+        ...prev,
+        certificates: prev.certificates.map((c) =>
+          c.id === certId
+            ? {
+                ...c,
+                driveFolderUrl: clean || undefined,
+                updatedAt: new Date().toISOString(),
+              }
+            : c
+        ),
+      }));
+      showToast(
+        'success',
+        clean ? 'Link Google Drive sertifikat disimpan.' : 'Link Google Drive sertifikat dihapus.'
+      );
+    },
+    [showToast]
+  );
+
+  // Auto-pull live Data_Mualaf & User once on boot across devices
   useEffect(() => {
-    if (hasAutoPulledRef.current) return;
     if (!isSheetsConfigReady(sheetsConfig)) return;
-    if (sheetsConfig.mode === 'google_api' && !driveAuthState.hasAccessToken) return;
-    hasAutoPulledRef.current = true;
-    void handlePullFromSheets(sheetsConfig, true);
+
+    const hasWebhook = Boolean(sheetsConfig.webhookUrl.trim());
+    const useAppsScript =
+      (sheetsConfig.mode === 'apps_script' && hasWebhook) ||
+      (!extractSpreadsheetId(sheetsConfig.spreadsheetId) && hasWebhook);
+
+    // 1) Apps Script mode or authenticated Google API mode: full pull immediately
+    if (useAppsScript || driveAuthState.hasAccessToken) {
+      if (hasAutoPulledRef.current) return;
+      hasAutoPulledRef.current = true;
+      void handlePullFromSheets(sheetsConfig, true);
+      return;
+    }
+
+    // 2) Locked Google API mode on a fresh device without OAuth token yet: try silent public read-only pull
+    const spreadsheetId = extractSpreadsheetId(sheetsConfig.spreadsheetId);
+    if (!spreadsheetId || hasAutoPulledPublicRef.current) return;
+    hasAutoPulledPublicRef.current = true;
+
+    let cancelled = false;
+    const dataTab = sheetsConfig.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+    const userTab = sheetsConfig.userSheetName || DEFAULT_USER_SHEET_NAME;
+
+    void fetchPublicMualafAndUsersFallback(spreadsheetId, dataTab, userTab)
+      .then((pub) => {
+        if (cancelled || !pub.reachable) return;
+        setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users));
+        setSheetsConfig((prev) => {
+          const next = { ...prev, lastSyncedAt: new Date().toISOString() };
+          saveSheetsConfig(next);
+          return next;
+        });
+      })
+      .catch(() => {
+        // Silent fallback: user can still sign in with Google or trigger manual sync
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [sheetsConfig, driveAuthState.hasAccessToken, handlePullFromSheets]);
+
+  // When signed into Google Drive on a fresh device with no Spreadsheet configured yet, auto-detect MQC spreadsheet
+  useEffect(() => {
+    if (!driveAuthState.hasAccessToken) return;
+    if (isSheetsConfigReady(sheetsConfig)) return;
+    const token = getInMemoryDriveToken();
+    if (!token) return;
+
+    let cancelled = false;
+    void discoverMqcSpreadsheetsInDrive(token, MQC_DRIVE_PARENT_FOLDER_ID)
+      .then((candidates) => {
+        if (cancelled || candidates.length === 0) return;
+        const best = candidates[0];
+        const lower = best.name.toLowerCase();
+        const isHighConfidence =
+          best.inMqcFolder ||
+          lower.includes('mualaf') ||
+          lower.includes('mqc') ||
+          lower.includes('sertifikat');
+        if (!isHighConfidence) return;
+
+        const autoCfg: SheetsSyncConfig = {
+          ...sheetsConfig,
+          mode: 'google_api',
+          spreadsheetId: best.id,
+          spreadsheetTitle: best.name,
+        };
+        setSheetsConfig(autoCfg);
+        saveSheetsConfig(autoCfg);
+        void handlePullFromSheets(autoCfg, true);
+      })
+      .catch(() => {
+        // Silent discovery failure — user can still pick manually
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [driveAuthState.hasAccessToken, sheetsConfig, handlePullFromSheets]);
 
   // Mandatory explicit confirmation gate for ANY mutating Google Sheets API operation
   const requestAppendMualafConfirmation = useCallback(
@@ -612,10 +922,14 @@ export default function App() {
   const handleConfirmSheetsWrite = async () => {
     if (!pendingSheetsWrite) return;
     const cfg = pendingSheetsWrite.config;
+    const hasWebhook = Boolean(cfg.webhookUrl.trim());
+    const useAppsScript =
+      (cfg.mode === 'apps_script' && hasWebhook) ||
+      (!extractSpreadsheetId(cfg.spreadsheetId) && hasWebhook);
 
     setIsWritingSheets(true);
     try {
-      if (cfg.mode === 'apps_script') {
+      if (useAppsScript) {
         if (pendingSheetsWrite.kind === 'delete_mualaf_rows') {
           showToast(
             'error',
@@ -952,7 +1266,7 @@ export default function App() {
 
   // Opens explicit confirmation dialog before any mutating Google Drive API call
   const handleRequestDriveUpload = (currentAttachments: DriveDocumentAttachments) => {
-    const folderName = buildDriveFolderName(currentEffectiveRegNumber);
+    const folderName = buildDriveFolderName(currentEffectiveRegNumber, formData.birthName);
     setPendingDriveConfirm({
       folderName,
       registrationNumber: currentEffectiveRegNumber,
@@ -979,7 +1293,7 @@ export default function App() {
         throw new Error('Gagal menyimpan data sertifikat sebelum mengunggah.');
       }
 
-      const folderName = buildDriveFolderName(saved.registrationNumber);
+      const folderName = buildDriveFolderName(saved.registrationNumber, saved.birthName);
       setDriveUploadProgress(`Membuat folder "${folderName}" di Google Drive...`);
 
       const folder = await findOrCreateMualafDriveFolder(
@@ -1320,12 +1634,28 @@ export default function App() {
   };
 
   const handleSaveSheetsConfig = (next: SheetsSyncConfig) => {
-    setSheetsConfig(next);
-    saveSheetsConfig(next);
+    const deployment = getDeploymentLockedSheetsConfig();
+    const effectiveNext: SheetsSyncConfig =
+      deployment.isDeploymentLocked && deployment.config
+        ? {
+            ...next,
+            mode: deployment.config.mode,
+            spreadsheetId: deployment.config.spreadsheetId,
+            webhookUrl: deployment.config.webhookUrl,
+            dataSheetName: deployment.config.dataSheetName,
+            userSheetName: deployment.config.userSheetName,
+            locked: true,
+          }
+        : next;
+
+    setSheetsConfig(effectiveNext);
+    saveSheetsConfig(effectiveNext);
     showToast(
       'success',
-      isSheetsConfigReady(next)
-        ? 'Pengaturan Google Sheets disimpan.'
+      isSheetsConfigReady(effectiveNext)
+        ? effectiveNext.locked
+          ? 'Pengaturan Google Sheets disimpan & dikunci.'
+          : 'Pengaturan Google Sheets disimpan.'
         : 'Koneksi Google Sheets dinonaktifkan.'
     );
   };
@@ -1344,6 +1674,7 @@ export default function App() {
       {showSheetsModal && (
         <SheetsConnectModal
           config={sheetsConfig}
+          isDeploymentLocked={isDeploymentLocked}
           totalRecords={roleScopedCertificatesCount}
           driveUserEmail={driveAuthState.user?.email ?? null}
           driveHasToken={driveAuthState.hasAccessToken}
@@ -1352,6 +1683,7 @@ export default function App() {
           unauthorizedDomainHost={unauthorizedDomainHost}
           onSignInDrive={handleSignInDrive}
           onSignOutDrive={handleSignOutDrive}
+          onAutoDiscoverDatabase={handleAutoDiscoverDatabase}
           onSaveConfig={handleSaveSheetsConfig}
           onPullFromSheets={(overrideCfg) => handlePullFromSheets(overrideCfg, false)}
           onRequestSeedUserSheet={requestSeedUserSheetConfirmation}
@@ -1754,6 +2086,7 @@ export default function App() {
             formData={formData}
             onChange={setFormData}
             regionals={db.regionals}
+            existingCertificates={db.certificates}
             lockedRegionalCode={lockedRegionalCode}
             lastGlobalCounter={db.lastGlobalCounter}
             editingCertId={editingCertId}
@@ -1784,6 +2117,11 @@ export default function App() {
             regionals={db.regionals}
             sheetsConnected={sheetsConnected}
             sheetsSupportsDelete={sheetsConnected && sheetsConfig.mode === 'google_api'}
+            isSyncingSheets={isSyncingSheets}
+            isMatchingDriveLinks={isMatchingDriveLinks}
+            onSyncSheetsNow={() => void handlePullFromSheets(undefined, false)}
+            onAutoMatchDriveLinks={handleAutoMatchDriveLinks}
+            onUpdateCertificateDriveUrl={handleUpdateCertificateDriveUrl}
             onEditCertificate={handleEditCertificate}
             onDownloadCertificatePdf={handleDownloadCertificatePdf}
             onReprintCertificate={handleReprintCertificate}
@@ -1918,7 +2256,7 @@ export default function App() {
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 font-semibold text-mqc-800 hover:underline"
                   >
-                    SERTIFIKAT MUALAF MQC / 2026
+                    Arsip Sertifikat Mualaf MQC
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 </div>

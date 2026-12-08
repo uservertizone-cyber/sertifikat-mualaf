@@ -1,15 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   Check,
+  CheckCircle2,
   CloudUpload,
   Download,
   Edit3,
-  ExternalLink,
   Eye,
   FileEdit,
   FileText,
   FolderPlus,
   ImagePlus,
+  Info,
   Loader2,
   Lock,
   LogOut,
@@ -18,16 +21,23 @@ import {
   Printer,
   RotateCcw,
   Save,
+  ShieldCheck,
+  Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { FORMER_RELIGION_PRESETS } from '../data/seedRegionals';
 import {
-  buildDriveFolderName,
-  MQC_DRIVE_PARENT_FOLDER_URL,
-} from '../services/googleDrive';
+  FIELD_LABELS_ID,
+  validateCertificateFormWithAI,
+  type CertificateValidationIssue,
+  type CertificateValidationResult,
+} from '../services/certificateAiValidator';
+import { buildDriveFolderName } from '../services/googleDrive';
 import type {
   CertificateFormData,
+  CertificateRecord,
   GenderOption,
   NationalityType,
   PhotoPosition,
@@ -53,6 +63,7 @@ interface GeneratorViewProps {
   formData: CertificateFormData;
   onChange: (next: CertificateFormData) => void;
   regionals: Regional[];
+  existingCertificates: CertificateRecord[];
   lockedRegionalCode: string | null;
   lastGlobalCounter: number;
   editingCertId: string | null;
@@ -83,6 +94,7 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
   formData,
   onChange,
   regionals,
+  existingCertificates,
   lockedRegionalCode,
   lastGlobalCounter,
   editingCertId,
@@ -114,6 +126,12 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
   const [zoomMode, setZoomMode] = useState<'fit' | 'actual'>('fit');
   const [fitScale, setFitScale] = useState<number>(0.72);
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  // AI Data Validation State
+  const [isRunningAiCheck, setIsRunningAiCheck] = useState(false);
+  const [aiResult, setAiResult] = useState<CertificateValidationResult | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiCheckedSignature, setAiCheckedSignature] = useState<string | null>(null);
 
   const isPresetReligion = FORMER_RELIGION_PRESETS.includes(
     formData.formerReligion as (typeof FORMER_RELIGION_PRESETS)[number]
@@ -182,8 +200,8 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
   ]);
 
   const targetDriveFolderName = useMemo(
-    () => buildDriveFolderName(effectiveRegNumber),
-    [effectiveRegNumber]
+    () => buildDriveFolderName(effectiveRegNumber, formData.birthName),
+    [effectiveRegNumber, formData.birthName]
   );
 
   const activeScale = zoomMode === 'fit' ? fitScale : 1;
@@ -277,6 +295,166 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
     }
     setValidationError(null);
     return true;
+  };
+
+  const currentFormSignature = useMemo(
+    () =>
+      JSON.stringify([
+        effectiveRegNumber,
+        formData.regionalCode,
+        formData.issueDate,
+        formData.ikrarDate,
+        formData.ikrarLocation,
+        formData.birthName,
+        formData.gender,
+        formData.nationality,
+        formData.countryName,
+        formData.birthPlace,
+        formData.birthDateText,
+        formData.address,
+        formData.formerReligion,
+        formData.hideFormerReligion,
+        formData.idNumber,
+        formData.pengurusName,
+        formData.saksiName,
+      ]),
+    [effectiveRegNumber, formData]
+  );
+
+  const isAiResultStale = Boolean(
+    aiResult && aiCheckedSignature && aiCheckedSignature !== currentFormSignature
+  );
+
+  const nikLiveHint = useMemo(() => {
+    const raw = (formData.idNumber || '').trim();
+    if (!raw) return null;
+    if (formData.nationality === 'WNA') {
+      return {
+        tone: 'neutral' as const,
+        text: `Identitas WNA (${raw.length} karakter)`,
+      };
+    }
+    const digitsOnly = raw.replace(/\D/g, '');
+    const hasNonDigits = /\D/.test(raw);
+    if (!digitsOnly) return null;
+
+    if (digitsOnly.length === 16 && !hasNonDigits) {
+      return {
+        tone: 'ok' as const,
+        text: 'NIK 16/16 digit · Format panjang tepat',
+      };
+    }
+    if (digitsOnly.length > 16) {
+      return {
+        tone: 'error' as const,
+        text: `NIK kelebihan ${digitsOnly.length - 16} digit (${digitsOnly.length}/16 digit)`,
+      };
+    }
+    if (digitsOnly.length >= 10 && digitsOnly.length < 16) {
+      return {
+        tone: 'warn' as const,
+        text: `NIK kurang ${16 - digitsOnly.length} digit (${digitsOnly.length}/16 digit)`,
+      };
+    }
+    if (hasNonDigits && digitsOnly.length === 16) {
+      return {
+        tone: 'warn' as const,
+        text: '16 digit terdeteksi, namun mengandung spasi/tanda baca',
+      };
+    }
+    return {
+      tone: 'neutral' as const,
+      text: `${raw.length} karakter (${digitsOnly.length} angka)`,
+    };
+  }, [formData.idNumber, formData.nationality]);
+
+  const handleRunAiValidation = async () => {
+    setAiError(null);
+    setIsRunningAiCheck(true);
+    try {
+      const result = await validateCertificateFormWithAI({
+        formData,
+        registrationNumber: effectiveRegNumber,
+        selectedRegional,
+        latestGlobalCounter: lastGlobalCounter,
+        existingCertificates,
+        editingCertId,
+      });
+      setAiResult(result);
+      setAiCheckedSignature(currentFormSignature);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal menjalankan pemeriksaan AI. Coba beberapa saat lagi.';
+      setAiError(msg);
+    } finally {
+      setIsRunningAiCheck(false);
+    }
+  };
+
+  const canApplyAiSuggestion = (issue: CertificateValidationIssue): boolean => {
+    if (!issue.suggestedValue) return false;
+    return (
+      issue.field === 'birthName' ||
+      issue.field === 'birthPlace' ||
+      issue.field === 'birthDateText' ||
+      issue.field === 'address' ||
+      issue.field === 'formerReligion' ||
+      issue.field === 'idNumber' ||
+      issue.field === 'ikrarDate' ||
+      issue.field === 'issueDate' ||
+      issue.field === 'ikrarLocation' ||
+      issue.field === 'countryName' ||
+      issue.field === 'pengurusName' ||
+      issue.field === 'saksiName' ||
+      issue.field === 'gender' ||
+      issue.field === 'nationality'
+    );
+  };
+
+  const handleApplyAiFix = (issue: CertificateValidationIssue) => {
+    const val = issue.suggestedValue?.trim();
+    if (!val) return;
+
+    if (issue.field === 'gender') {
+      if (val === 'Laki-laki' || val === 'Perempuan') {
+        handleField('gender', val);
+      }
+      return;
+    }
+    if (issue.field === 'nationality') {
+      if (val === 'WNI' || val === 'WNA') {
+        onChange({
+          ...formData,
+          nationality: val,
+          countryName: val === 'WNI' ? 'Indonesia' : formData.countryName,
+        });
+      }
+      return;
+    }
+    if (issue.field === 'ikrarDate' || issue.field === 'issueDate') {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+        handleField(issue.field, val);
+      }
+      return;
+    }
+    if (
+      issue.field === 'birthName' ||
+      issue.field === 'birthPlace' ||
+      issue.field === 'birthDateText' ||
+      issue.field === 'address' ||
+      issue.field === 'formerReligion' ||
+      issue.field === 'idNumber' ||
+      issue.field === 'pengurusName' ||
+      issue.field === 'saksiName'
+    ) {
+      handleField(issue.field, val.toUpperCase());
+      return;
+    }
+    if (issue.field === 'ikrarLocation' || issue.field === 'countryName') {
+      handleField(issue.field, val);
+    }
   };
 
   const handleSubmit = (action: 'save' | 'print' | 'pdf') => {
@@ -738,8 +916,29 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
                     value={formData.idNumber}
                     onChange={(e) => handleField('idNumber', e.target.value.toUpperCase())}
                     placeholder="Contoh: 1371011908920003"
-                    className="w-full px-3.5 py-2.5 min-h-[44px] text-base sm:text-sm font-mono uppercase bg-white border border-slate-300 rounded-xl tabular-nums focus:outline-none focus:ring-2 focus:ring-mqc-600/20 focus:border-mqc-600"
+                    className={`w-full px-3.5 py-2.5 min-h-[44px] text-base sm:text-sm font-mono uppercase bg-white border rounded-xl tabular-nums focus:outline-none focus:ring-2 ${
+                      nikLiveHint?.tone === 'error'
+                        ? 'border-rose-400 focus:ring-rose-500/20 focus:border-rose-500'
+                        : nikLiveHint?.tone === 'warn'
+                          ? 'border-amber-400 focus:ring-amber-500/20 focus:border-amber-500'
+                          : 'border-slate-300 focus:ring-mqc-600/20 focus:border-mqc-600'
+                    }`}
                   />
+                  {nikLiveHint && (
+                    <p
+                      className={`mt-1 text-[11px] font-medium tabular-nums ${
+                        nikLiveHint.tone === 'error'
+                          ? 'text-rose-700'
+                          : nikLiveHint.tone === 'warn'
+                            ? 'text-amber-700'
+                            : nikLiveHint.tone === 'ok'
+                              ? 'text-mqc-700'
+                              : 'text-slate-500'
+                      }`}
+                    >
+                      {nikLiveHint.text}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -950,15 +1149,6 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
                 <h2 className="text-sm font-bold text-slate-900">
                   04. Lampiran Dokumen Google Drive
                 </h2>
-                <a
-                  href={MQC_DRIVE_PARENT_FOLDER_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-mqc-700 hover:underline whitespace-nowrap"
-                >
-                  Buka Folder 2026
-                  <ExternalLink className="w-3 h-3" />
-                </a>
               </div>
 
               {/* Google Account Connection Card */}
@@ -1098,6 +1288,161 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
                   <span>Sertakan file PDF Sertifikat Syahadat ke dalam folder Google Drive</span>
                 </label>
               </div>
+            </div>
+
+            {/* Section 5: Pemeriksa Data AI (Anti Salah Input) */}
+            <div className="p-4 bg-gradient-to-br from-mqc-50/90 via-white to-slate-50 border border-mqc-200/90 rounded-2xl space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <span className="w-8 h-8 rounded-xl bg-mqc-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                    <Sparkles className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-xs sm:text-sm font-bold text-slate-900">
+                      Pemeriksa Data AI (Anti Salah Input)
+                    </h3>
+                    <p className="text-[11px] text-slate-600 leading-relaxed mt-0.5">
+                      Cek otomatis panjang NIK &amp; kecocokan tanggal lahir di NIK, tanggal
+                      syahadat vs tanggal lahir, duplikasi, hingga konsistensi nomor sertifikat.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={isRunningAiCheck}
+                  onClick={() => void handleRunAiValidation()}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold text-white bg-mqc-700 hover:bg-mqc-800 rounded-xl transition-colors whitespace-nowrap disabled:opacity-60"
+                >
+                  {isRunningAiCheck ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                  )}
+                  {isRunningAiCheck
+                    ? 'Memeriksa Data...'
+                    : aiResult
+                      ? 'Periksa Ulang AI'
+                      : 'Periksa Data dengan AI'}
+                </button>
+              </div>
+
+              {aiError && (
+                <div
+                  role="alert"
+                  className="px-3 py-2.5 text-xs font-medium text-rose-800 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{aiError}</span>
+                </div>
+              )}
+
+              {aiResult && (
+                <div className="space-y-2.5 pt-1">
+                  {/* Overall Status Banner */}
+                  <div
+                    className={`p-3 rounded-xl border flex items-start gap-2.5 ${
+                      aiResult.overallStatus === 'valid'
+                        ? 'bg-emerald-50/90 border-emerald-200 text-emerald-950'
+                        : aiResult.overallStatus === 'error'
+                          ? 'bg-rose-50/90 border-rose-200 text-rose-950'
+                          : 'bg-amber-50/90 border-amber-200 text-amber-950'
+                    }`}
+                  >
+                    {aiResult.overallStatus === 'valid' ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                    ) : aiResult.overallStatus === 'error' ? (
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold">
+                          {aiResult.overallStatus === 'valid'
+                            ? 'Data Konsisten & Siap Dicetak'
+                            : aiResult.overallStatus === 'error'
+                              ? `Ditemukan Kesalahan Input (${aiResult.issues.length} catatan)`
+                              : `Perlu Pemeriksaan Tambahan (${aiResult.issues.length} catatan)`}
+                        </span>
+                        {isAiResultStale && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 bg-white/80 border border-current/20 rounded-md">
+                            Form diubah · Klik Periksa Ulang
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] leading-relaxed opacity-90">{aiResult.summary}</p>
+                    </div>
+                  </div>
+
+                  {/* Detailed Issues List */}
+                  {aiResult.issues.length > 0 && (
+                    <div className="space-y-2">
+                      {aiResult.issues.map((issue, idx) => (
+                        <div
+                          key={`${issue.field}-${idx}-${issue.title}`}
+                          className={`p-3 rounded-xl border bg-white space-y-1.5 ${
+                            issue.severity === 'error'
+                              ? 'border-rose-200/90'
+                              : issue.severity === 'warning'
+                                ? 'border-amber-200/90'
+                                : 'border-slate-200'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold uppercase rounded-md ${
+                                issue.severity === 'error'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : issue.severity === 'warning'
+                                    ? 'bg-amber-100 text-amber-900'
+                                    : 'bg-slate-100 text-slate-700'
+                              }`}
+                            >
+                              {issue.severity === 'error' ? (
+                                <AlertCircle className="w-3 h-3" />
+                              ) : issue.severity === 'warning' ? (
+                                <AlertTriangle className="w-3 h-3" />
+                              ) : (
+                                <Info className="w-3 h-3" />
+                              )}
+                              {issue.severity === 'error'
+                                ? 'Kesalahan'
+                                : issue.severity === 'warning'
+                                  ? 'Peringatan'
+                                  : 'Saran'}
+                            </span>
+                            <span className="px-2 py-0.5 text-[10px] font-semibold bg-mqc-50 text-mqc-800 border border-mqc-200/80 rounded-md">
+                              {FIELD_LABELS_ID[issue.field] ?? issue.field}
+                            </span>
+                            <span className="text-xs font-bold text-slate-900">{issue.title}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-700 leading-relaxed">
+                            {issue.detail}
+                          </p>
+                          <p className="text-[11px] text-slate-500 leading-relaxed">
+                            <strong className="text-slate-700">Saran:</strong> {issue.suggestion}
+                          </p>
+                          {canApplyAiSuggestion(issue) && issue.suggestedValue && (
+                            <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100">
+                              <span className="text-[11px] font-mono text-mqc-800 truncate">
+                                Nilai disarankan: <strong>{issue.suggestedValue}</strong>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleApplyAiFix(issue)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[30px] text-[11px] font-semibold text-mqc-900 bg-mqc-100 hover:bg-mqc-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                              >
+                                <Wand2 className="w-3 h-3" />
+                                Terapkan Perbaikan
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Primary Actions */}

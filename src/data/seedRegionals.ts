@@ -1,7 +1,7 @@
 import type { Regional } from '../types/mqc';
 
-// Updated based on latest verified official certificate (602/MQC/JMB/153/XII/2026)
-export const INITIAL_GLOBAL_COUNTER = 602;
+// Updated based on latest verified official certificate (605/MQC/MEDAN/25/XII/2026)
+export const INITIAL_GLOBAL_COUNTER = 605;
 export const DEFAULT_PUSAT_ACCESS_CODE = 'MQCPUSAT';
 
 export const SEED_REGIONALS: Regional[] = [
@@ -27,7 +27,7 @@ export const SEED_REGIONALS: Regional[] = [
     code: 'JMB',
     name: 'Jambi',
     defaultLocation: 'Jambi, Indonesia',
-    lastCounter: 153,
+    lastCounter: 155,
     pic: 'Ust. Faishal',
     wa: '0852-6711-2300',
     accessCode: 'JMB',
@@ -54,7 +54,7 @@ export const SEED_REGIONALS: Regional[] = [
     code: 'MEDAN',
     name: 'Medan',
     defaultLocation: 'Medan, Indonesia',
-    lastCounter: 20,
+    lastCounter: 25,
     pic: 'Tim MQC Medan',
     wa: '-',
     accessCode: 'MEDAN',

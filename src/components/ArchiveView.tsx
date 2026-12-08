@@ -19,6 +19,7 @@ import {
   MessageCircle,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   Search,
   Table2,
@@ -26,6 +27,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { buildDriveSearchUrlForCertificate } from '../services/googleDrive';
 import type { CertificateRecord, PortalSession, Regional } from '../types/mqc';
 import {
   buildSpreadsheetTsv,
@@ -63,6 +65,11 @@ interface ArchiveViewProps {
   regionals: Regional[];
   sheetsConnected: boolean;
   sheetsSupportsDelete: boolean;
+  isSyncingSheets?: boolean;
+  isMatchingDriveLinks?: boolean;
+  onSyncSheetsNow?: () => void;
+  onAutoMatchDriveLinks?: () => Promise<void>;
+  onUpdateCertificateDriveUrl?: (certId: string, driveUrl: string) => void;
   onEditCertificate: (cert: CertificateRecord) => void;
   onDownloadCertificatePdf: (cert: CertificateRecord) => void;
   onReprintCertificate: (cert: CertificateRecord) => void;
@@ -105,6 +112,11 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
   regionals,
   sheetsConnected,
   sheetsSupportsDelete,
+  isSyncingSheets = false,
+  isMatchingDriveLinks = false,
+  onSyncSheetsNow,
+  onAutoMatchDriveLinks,
+  onUpdateCertificateDriveUrl,
   onEditCertificate,
   onDownloadCertificatePdf,
   onReprintCertificate,
@@ -121,7 +133,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
   const isPusat = portalSession.role === 'pusat';
   const [searchQuery, setSearchQuery] = useState('');
   const [regionalFilter, setRegionalFilter] = useState<string>('ALL');
-  const [sortBy, setSortBy] = useState<SortOption>('input_newest');
+  const [sortBy, setSortBy] = useState<SortOption>('reg_desc');
   const [yearFilter, setYearFilter] = useState<string>('ALL');
   const [genderFilter, setGenderFilter] = useState<GenderFilter>('ALL');
   const [nationalityFilter, setNationalityFilter] = useState<NationalityFilter>('ALL');
@@ -134,6 +146,10 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
 
   const [pendingDelete, setPendingDelete] = useState<CertificateRecord | null>(null);
   const [previewCert, setPreviewCert] = useState<CertificateRecord | null>(null);
+  const [editingDriveCert, setEditingDriveCert] = useState<CertificateRecord | null>(null);
+  const [driveLinkInput, setDriveLinkInput] = useState('');
+  const [driveLinkError, setDriveLinkError] = useState<string | null>(null);
+  const [copiedDriveId, setCopiedDriveId] = useState<string | null>(null);
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
   const [focusedDupGroupId, setFocusedDupGroupId] = useState<string | null>(null);
   const [copiedTsv, setCopiedTsv] = useState(false);
@@ -346,7 +362,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     setNationalityFilter('ALL');
     setDriveFilter('ALL');
     setDuplicateFilter('ALL');
-    setSortBy('input_newest');
+    setSortBy('reg_desc');
   };
 
   const openDuplicateModalForGroup = (groupId: string | null = null) => {
@@ -384,6 +400,40 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
     }
     setCopiedRegId(cert.id);
     window.setTimeout(() => setCopiedRegId(null), 1800);
+  };
+
+  const handleCopyDriveUrl = async (cert: CertificateRecord) => {
+    if (!cert.driveFolderUrl) return;
+    try {
+      await navigator.clipboard.writeText(cert.driveFolderUrl);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = cert.driveFolderUrl;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    setCopiedDriveId(cert.id);
+    window.setTimeout(() => setCopiedDriveId(null), 1800);
+  };
+
+  const openEditDriveLinkModal = (cert: CertificateRecord) => {
+    setEditingDriveCert(cert);
+    setDriveLinkInput(cert.driveFolderUrl || '');
+    setDriveLinkError(null);
+  };
+
+  const handleSaveDriveLinkModal = () => {
+    if (!editingDriveCert || !onUpdateCertificateDriveUrl) return;
+    const trimmed = driveLinkInput.trim();
+    if (trimmed && !/^https?:\/\//i.test(trimmed)) {
+      setDriveLinkError('Link harus diawali https:// (contoh: https://drive.google.com/...).');
+      return;
+    }
+    onUpdateCertificateDriveUrl(editingDriveCert.id, trimmed);
+    setEditingDriveCert(null);
+    setDriveLinkError(null);
   };
 
   const handleImportFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -582,6 +632,39 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
               <Link2 className="w-3.5 h-3.5" />
               {sheetsConnected ? 'Google Sheets Terhubung' : 'Hubungkan Google Sheets'}
             </button>
+
+            {sheetsConnected && onSyncSheetsNow && (
+              <button
+                type="button"
+                disabled={isSyncingSheets}
+                onClick={onSyncSheetsNow}
+                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-semibold text-mqc-900 bg-white border border-mqc-300 hover:bg-mqc-50 rounded-xl transition-colors whitespace-nowrap disabled:opacity-50"
+              >
+                {isSyncingSheets ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                Tarik Data
+              </button>
+            )}
+
+            {onAutoMatchDriveLinks && roleScopedCertificates.length > 0 && (
+              <button
+                type="button"
+                disabled={isMatchingDriveLinks}
+                onClick={() => void onAutoMatchDriveLinks()}
+                title="Pindai folder arsip Google Drive MQC dan cocokkan link berdasarkan Nama & No. Sertifikat"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] text-xs font-semibold text-mqc-900 bg-mqc-50 border border-mqc-200 hover:bg-mqc-100 rounded-xl transition-colors whitespace-nowrap disabled:opacity-50"
+              >
+                {isMatchingDriveLinks ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FolderOpen className="w-3.5 h-3.5" />
+                )}
+                {isMatchingDriveLinks ? 'Mencocokkan Drive...' : 'Cocokkan Link Drive'}
+              </button>
+            )}
 
             <button
               type="button"
@@ -879,18 +962,72 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
                       ID: {cert.idNumber || '-'} · Asal:{' '}
                       {cert.hideFormerReligion ? '(Disembunyikan)' : cert.formerReligion || '-'}
                     </div>
-                    {cert.driveFolderUrl && (
-                      <a
-                        href={cert.driveFolderUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-mqc-700 font-semibold hover:underline pt-0.5"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                        Buka Folder Google Drive
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
+                    <div className="pt-1.5 flex flex-wrap items-center gap-1.5">
+                      {cert.driveFolderUrl ? (
+                        <>
+                          <a
+                            href={cert.driveFolderUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-mqc-900 bg-mqc-50 border border-mqc-200 hover:bg-mqc-100 rounded-lg max-w-full"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 shrink-0 text-mqc-700" />
+                            <span className="truncate">
+                              Drive: {cert.birthName} ({cert.registrationNumber})
+                            </span>
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyDriveUrl(cert)}
+                            aria-label="Salin link Google Drive"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                          >
+                            {copiedDriveId === cert.id ? (
+                              <Check className="w-3 h-3 text-mqc-700" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                          </button>
+                          {onUpdateCertificateDriveUrl && (
+                            <button
+                              type="button"
+                              onClick={() => openEditDriveLinkModal(cert)}
+                              aria-label="Ubah link Google Drive"
+                              className="inline-flex items-center px-2 py-1 text-[11px] font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <a
+                            href={buildDriveSearchUrlForCertificate(
+                              cert.registrationNumber,
+                              cert.birthName
+                            )}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-mqc-800 bg-slate-100 hover:bg-mqc-50 border border-slate-200 rounded-lg"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                            Cari di Drive ({cert.registrationNumber})
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          </a>
+                          {onUpdateCertificateDriveUrl && (
+                            <button
+                              type="button"
+                              onClick={() => openEditDriveLinkModal(cert)}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-mqc-900 bg-mqc-50 hover:bg-mqc-100 border border-mqc-200 rounded-lg"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              Atur Link
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-6 gap-1.5 pt-2 border-t border-slate-100">
@@ -1017,7 +1154,7 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
                       Alamat
                     </th>
                     <th className="py-3 px-3 border-r border-slate-200 whitespace-nowrap">
-                      Folder Drive
+                      Link Drive Sertifikat
                     </th>
                     <th className="py-3 px-3 text-right whitespace-nowrap sticky right-0 bg-slate-100/95 border-l border-slate-200">
                       Aksi
@@ -1115,18 +1252,71 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
                         </td>
                         <td className="py-2.5 px-3 border-r border-slate-100 whitespace-nowrap">
                           {cert.driveFolderUrl ? (
-                            <a
-                              href={cert.driveFolderUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-mqc-800 bg-mqc-50 hover:bg-mqc-100 rounded-lg transition-colors"
-                            >
-                              <FolderOpen className="w-3 h-3" />
-                              Buka Drive
-                              <ExternalLink className="w-2.5 h-2.5" />
-                            </a>
+                            <div className="inline-flex items-center gap-1 max-w-[230px]">
+                              <a
+                                href={cert.driveFolderUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={`Buka arsip Google Drive untuk ${cert.birthName} (${cert.registrationNumber})\n${cert.driveFolderUrl}`}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-mqc-900 bg-mqc-50 hover:bg-mqc-100 border border-mqc-200/80 rounded-lg transition-colors min-w-0"
+                              >
+                                <FolderOpen className="w-3 h-3 shrink-0 text-mqc-700" />
+                                <span className="truncate max-w-[140px]">
+                                  {cert.birthName} · {cert.registrationNumber}
+                                </span>
+                                <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyDriveUrl(cert)}
+                                title="Salin link Google Drive"
+                                className="p-1 text-slate-400 hover:text-mqc-700 hover:bg-slate-100 rounded"
+                              >
+                                {copiedDriveId === cert.id ? (
+                                  <Check className="w-3 h-3 text-mqc-700" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                              </button>
+                              {onUpdateCertificateDriveUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditDriveLinkModal(cert)}
+                                  title="Ubah link Google Drive sertifikat ini"
+                                  className="p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
                           ) : (
-                            <span className="text-slate-400">Belum diunggah</span>
+                            <div className="inline-flex items-center gap-1">
+                              <a
+                                href={buildDriveSearchUrlForCertificate(
+                                  cert.registrationNumber,
+                                  cert.birthName
+                                )}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={`Cari berkas "${cert.birthName}" (${cert.registrationNumber}) di Google Drive MQC`}
+                                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-mqc-800 bg-slate-100 hover:bg-mqc-50 border border-slate-200 rounded-lg transition-colors"
+                              >
+                                <FolderOpen className="w-3 h-3 shrink-0" />
+                                Cari di Drive
+                                <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                              </a>
+                              {onUpdateCertificateDriveUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => openEditDriveLinkModal(cert)}
+                                  title={`Tempel link Google Drive untuk ${cert.birthName} (${cert.registrationNumber})`}
+                                  className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] font-semibold text-mqc-900 bg-mqc-50 hover:bg-mqc-100 border border-mqc-200 rounded-lg"
+                                >
+                                  <Link2 className="w-2.5 h-2.5" />
+                                  Link
+                                </button>
+                              )}
+                            </div>
                           )}
                         </td>
                         <td className="py-2 px-3 text-right whitespace-nowrap sticky right-0 bg-white border-l border-slate-200">
@@ -1379,6 +1569,113 @@ export const ArchiveView: React.FC<ArchiveViewProps> = ({
           </div>
         </div>
       )}
+      {/* Edit / Attach Per-Certificate Google Drive Link Modal */}
+      {editingDriveCert && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900">
+                  Link Google Drive Sertifikat
+                </h3>
+                <p className="text-xs text-slate-500 truncate">
+                  {editingDriveCert.birthName} ·{' '}
+                  <span className="font-mono">{editingDriveCert.registrationNumber}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingDriveCert(null)}
+                aria-label="Tutup"
+                className="min-h-[38px] min-w-[38px] flex items-center justify-center text-slate-500 hover:text-slate-900 rounded-xl"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs">
+              <div className="p-3 bg-mqc-50/70 border border-mqc-200/80 rounded-xl flex items-center justify-between gap-2">
+                <span className="text-slate-700">
+                  Belum tahu link-nya? Cari otomatis berkas atas nama ini di Google Drive:
+                </span>
+                <a
+                  href={buildDriveSearchUrlForCertificate(
+                    editingDriveCert.registrationNumber,
+                    editingDriveCert.birthName
+                  )}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-mqc-900 bg-white border border-mqc-300 hover:bg-mqc-100 rounded-lg shrink-0"
+                >
+                  Cari di Drive
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="edit-cert-drive-url"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
+                  URL Folder / File Google Drive
+                </label>
+                <input
+                  id="edit-cert-drive-url"
+                  type="url"
+                  value={driveLinkInput}
+                  onChange={(e) => {
+                    setDriveLinkInput(e.target.value);
+                    setDriveLinkError(null);
+                  }}
+                  placeholder="https://drive.google.com/drive/folders/... atau https://drive.google.com/file/d/..."
+                  className="w-full px-3.5 py-2.5 min-h-[44px] text-sm font-mono bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-mqc-600/20 focus:border-mqc-600"
+                />
+                {driveLinkError && (
+                  <p className="mt-1 text-xs font-medium text-red-700">{driveLinkError}</p>
+                )}
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
+              {editingDriveCert.driveFolderUrl ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateCertificateDriveUrl?.(editingDriveCert.id, '');
+                    setEditingDriveCert(null);
+                  }}
+                  className="px-3 py-2 min-h-[40px] text-xs font-medium text-red-700 hover:bg-red-50 rounded-xl"
+                >
+                  Hapus Link
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingDriveCert(null)}
+                  className="px-4 py-2 min-h-[40px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveDriveLinkModal}
+                  className="px-4 py-2 min-h-[40px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl"
+                >
+                  Simpan Link Drive
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Duplicate Review, Merge & Delete Modal */}
       {showDuplicateModal && (
         <DuplicateCleanupModal

@@ -112,6 +112,53 @@ export async function inspectSpreadsheetMetadata(
   };
 }
 
+function normalizeSheetKey(name: string): string {
+  return (name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+    .trim();
+}
+
+export function resolveBestSheetTab(
+  sheetNames: string[],
+  preferredName: string,
+  kind: 'data' | 'user'
+): string | null {
+  if (!Array.isArray(sheetNames) || sheetNames.length === 0) return null;
+
+  // 1. Exact case-insensitive match
+  const exact = sheetNames.find(
+    (s) => s.trim().toLowerCase() === preferredName.trim().toLowerCase()
+  );
+  if (exact) return exact;
+
+  // 2. Normalized alphanumeric match (e.g. "Data Mualaf" matches "Data_Mualaf")
+  const prefNorm = normalizeSheetKey(preferredName);
+  if (prefNorm) {
+    const normMatch = sheetNames.find((s) => normalizeSheetKey(s) === prefNorm);
+    if (normMatch) return normMatch;
+  }
+
+  if (kind === 'user') {
+    // Only match an explicit portal User/Akun tab, never a website Data_Users/Penulis table
+    const userHint = sheetNames.find((s) =>
+      /^(user|users|akun|akun_portal|portal_user|login_regional)$/i.test(s.trim())
+    );
+    return userHint ?? null;
+  }
+
+  // 3. Data tab keyword match
+  const dataHint = sheetNames.find((s) =>
+    /mualaf|sertifikat|database|rekap|master|arsip|data|form/i.test(s) &&
+    !/^user(s)?$|^akun$/i.test(s.trim())
+  );
+  if (dataHint) return dataHint;
+
+  // 4. Fallback: first tab that is not the User sheet
+  const nonUser = sheetNames.find((s) => !/^user(s)?$|^akun$/i.test(s.trim()));
+  return nonUser ?? sheetNames[0] ?? null;
+}
+
 export async function ensureSheetTabExists(
   accessToken: string,
   spreadsheetId: string,
@@ -119,9 +166,12 @@ export async function ensureSheetTabExists(
   headers: readonly string[]
 ): Promise<{ created: boolean; actualSheetName: string }> {
   const meta = await inspectSpreadsheetMetadata(accessToken, spreadsheetId);
-  const exactOrCaseMatch = meta.sheetNames.find(
-    (s) => s.trim().toLowerCase() === sheetName.trim().toLowerCase()
-  );
+  const kind: 'data' | 'user' =
+    sheetName.trim().toLowerCase() === DEFAULT_USER_SHEET_NAME.toLowerCase() ? 'user' : 'data';
+  const exactOrCaseMatch =
+    meta.sheetNames.find((s) => s.trim().toLowerCase() === sheetName.trim().toLowerCase()) ??
+    meta.sheetNames.find((s) => normalizeSheetKey(s) === normalizeSheetKey(sheetName)) ??
+    (kind === 'data' ? resolveBestSheetTab(meta.sheetNames, sheetName, 'data') : null);
 
   if (exactOrCaseMatch) {
     // Check if row 1 is empty; if so, initialize headers
@@ -187,7 +237,7 @@ export function parseRegNumberCounters(regNumber: string): {
   regionalCode: string | null;
   regionalNumber: number | null;
 } {
-  const match = /^\s*(\d+)\s*\/\s*MQC\s*\/\s*([A-Za-z0-9_-]+)\s*\/\s*(\d+)/i.exec(
+  const match = /(?:^|[^\d])(\d+)\s*\/\s*MQC\s*\/\s*([A-Za-z0-9_-]+)\s*\/\s*(\d+)/i.exec(
     regNumber || ''
   );
   if (!match) {
@@ -200,6 +250,49 @@ export function parseRegNumberCounters(regNumber: string): {
   };
 }
 
+const MONTH_NAME_TO_NUMBER: Record<string, number> = {
+  januari: 1,
+  january: 1,
+  jan: 1,
+  februari: 2,
+  february: 2,
+  pebruari: 2,
+  feb: 2,
+  maret: 3,
+  march: 3,
+  mar: 3,
+  april: 4,
+  apr: 4,
+  mei: 5,
+  may: 5,
+  juni: 6,
+  june: 6,
+  jun: 6,
+  juli: 7,
+  july: 7,
+  jul: 7,
+  agustus: 8,
+  august: 8,
+  agu: 8,
+  ags: 8,
+  aug: 8,
+  september: 9,
+  sept: 9,
+  sep: 9,
+  oktober: 10,
+  october: 10,
+  okt: 10,
+  oct: 10,
+  november: 11,
+  nopember: 11,
+  nov: 11,
+  nop: 11,
+  desember: 12,
+  december: 12,
+  des: 12,
+  dec: 12,
+};
+
 function normalizeIsoDateString(raw: string): string {
   const s = (raw || '').trim();
   if (!s) return getTodayIsoDate();
@@ -211,6 +304,28 @@ function normalizeIsoDateString(raw: string): string {
     const d = dmy[1].padStart(2, '0');
     const m = dmy[2].padStart(2, '0');
     return `${dmy[3]}-${m}-${d}`;
+  }
+
+  // Handle Indonesian / English "07 DESEMBER 2026" or "15 November 2026"
+  const idDate = /^(\d{1,2})(?:st|nd|rd|th)?[\s,.-]+([A-Za-z]+)[\s,.-]+(\d{4})$/i.exec(s);
+  if (idDate) {
+    const monthNum = MONTH_NAME_TO_NUMBER[idDate[2].toLowerCase()];
+    if (monthNum) {
+      const dd = idDate[1].padStart(2, '0');
+      const mm = String(monthNum).padStart(2, '0');
+      return `${idDate[3]}-${mm}-${dd}`;
+    }
+  }
+
+  // Handle English "APRIL 14TH, 2000" or "November 15, 2026"
+  const mdyText = /^([A-Za-z]+)[\s,.-]+(\d{1,2})(?:st|nd|rd|th)?[\s,.-]+(\d{4})$/i.exec(s);
+  if (mdyText) {
+    const monthNum = MONTH_NAME_TO_NUMBER[mdyText[1].toLowerCase()];
+    if (monthNum) {
+      const dd = mdyText[2].padStart(2, '0');
+      const mm = String(monthNum).padStart(2, '0');
+      return `${mdyText[3]}-${mm}-${dd}`;
+    }
   }
 
   const parsed = new Date(s);
@@ -276,19 +391,25 @@ const INDONESIAN_MONTHS = [
 ];
 
 const RECOGNIZED_HEADER_PATTERNS: RegExp[] = [
-  /no.*reg|nomor.*reg|no.*surat|nomor.*surat|no.*sertifikat|nomor.*sertifikat|registration/,
-  /nama.*lahir|nama.*mualaf|nama.*lengkap|birth.*name|^nama$/,
+  /\b(no|nomor|kode)\b.*(reg|surat|sertif|mqc)|registration\s*(no|number)|^no\s*reg$|^no\s*sertif|^no\s*surat$/,
+  /nama.*lahir|nama.*mualaf|nama.*lengkap|nama.*asli|nama.*sebelum|nama.*peserta|nama.*ktp|birth.*name|^nama$|^name$|^mualaf$/,
   /alamat|address|domisili/,
   /nik|ktp|passport|paspor|sim|identitas/,
-  /tgl.*ikrar|tanggal.*ikrar|tgl.*syahadat|tanggal.*syahadat|hari.*tanggal|ikrar.*date|^tanggal$|^tgl$/,
-  /kode.*reg|^regional$|cabang|wilayah/,
+  /tgl.*ikrar|tanggal.*ikrar|tgl.*syahadat|tanggal.*syahadat|tgl.*masuk.*islam|tanggal.*masuk.*islam|hari.*tanggal|ikrar.*date|^tanggal$|^tgl$/,
+  /kode.*reg|^regional$|cabang|wilayah|tempat.*masuk.*islam/,
   /agama/,
   /tempat.*lahir|tanggal.*lahir|tgl.*lahir|^ttl$/,
   /jenis.*kelamin|gender|kelamin|^jk$/,
 ];
 
+const EXCLUDED_REG_HEADER_RE =
+  /alamat|address|domisili|link|url|drive|folder|foto|gambar|file|lampiran|status|kirim|pengiriman|tanggal|tgl|waktu|nama|tempat|lokasi|agama|nik|ktp|hp|wa|telp|email|keterangan|catatan/;
+
+const EXCLUDED_NAME_HEADER_RE =
+  /pengurus|saksi|witness|regional|cabang|wilayah|pic|petugas|ustadz|pembimbing|negara|country|kua|kota|kabupaten|provinsi|tempat|lokasi|agama|alamat|address|domisili/;
+
 function detectDataHeaderRowIndex(rows: string[][]): number {
-  const maxCheck = Math.min(rows.length, 6);
+  const maxCheck = Math.min(rows.length, 15);
   let bestIdx = 0;
   let bestScore = -1;
 
@@ -312,6 +433,94 @@ function detectDataHeaderRowIndex(rows: string[][]): number {
   return bestScore >= 2 ? bestIdx : 0;
 }
 
+function isMqcRegNumberText(val: string): boolean {
+  const s = (val || '').trim();
+  if (!s || /^https?:\/\//i.test(s)) return false;
+  return /(?:^|[^\d])\d+\s*\/\s*MQC\s*\//i.test(s);
+}
+
+function inferRegNumberColumnFromContent(
+  rows: string[][],
+  startRow: number,
+  headers: string[]
+): number {
+  const counts = new Map<number, number>();
+  const sampleIndices = new Set<number>();
+
+  // Sample both first 80 data rows AND last 150 data rows (to catch recent #500-#605 entries)
+  const topEnd = Math.min(rows.length, startRow + 80);
+  for (let i = startRow; i < topEnd; i += 1) {
+    sampleIndices.add(i);
+  }
+  const bottomStart = Math.max(startRow, rows.length - 150);
+  for (let i = bottomStart; i < rows.length; i += 1) {
+    sampleIndices.add(i);
+  }
+
+  for (const i of sampleIndices) {
+    const row = rows[i];
+    if (!Array.isArray(row)) continue;
+    for (let c = 0; c < row.length; c += 1) {
+      const header = headers[c] ?? '';
+      if (/\b(alamat|address|domisili|link|url|drive)\b/.test(header)) continue;
+      const val = String(row[c] ?? '').trim();
+      if (isMqcRegNumberText(val)) {
+        counts.set(c, (counts.get(c) ?? 0) + 1);
+      }
+    }
+  }
+
+  let bestCol = -1;
+  let bestCount = 0;
+  for (const [col, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      bestCol = col;
+    }
+  }
+  return bestCount >= 1 ? bestCol : -1;
+}
+
+function inferBirthNameColumnFromHeadersOrContent(
+  headers: string[],
+  rows: string[][],
+  startRow: number,
+  regCol: number
+): number {
+  // 1. Any header containing "nama" or "name" that isn't pengurus/saksi/regional/alamat/etc.
+  const broadHeaderIdx = headers.findIndex(
+    (h) => /\bnama\b|\bname\b|\bmualaf\b/.test(h) && !EXCLUDED_NAME_HEADER_RE.test(h)
+  );
+  if (broadHeaderIdx !== -1) return broadHeaderIdx;
+
+  // 2. Fallback by content: find column with alphabetic multi-letter strings (not dates, URLs, or pure numbers)
+  const sampleEnd = Math.min(rows.length, startRow + 40);
+  const colScores = new Map<number, number>();
+  for (let i = startRow; i < sampleEnd; i += 1) {
+    const row = rows[i];
+    if (!Array.isArray(row)) continue;
+    for (let c = 0; c < row.length; c += 1) {
+      if (c === regCol) continue;
+      const val = String(row[c] ?? '').trim();
+      if (val.length < 3 || val.length > 80) continue;
+      if (/^https?:\/\//i.test(val) || /^\d+$/.test(val) || /\//.test(val)) continue;
+      if (/^[A-Za-zÀ-ÿ'.,\-\s]+$/.test(val) && /[A-Za-z]{3,}/.test(val)) {
+        colScores.set(c, (colScores.get(c) ?? 0) + 1);
+      }
+    }
+  }
+
+  let bestCol = -1;
+  let bestScore = 0;
+  for (const [col, score] of colScores.entries()) {
+    if (score > bestScore) {
+      bestScore = score;
+      bestCol = col;
+    }
+  }
+  return bestScore >= 2 ? bestCol : -1;
+}
+
 export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
   if (!Array.isArray(rows) || rows.length < 2) return [];
   const headerRowIdx = detectDataHeaderRowIndex(rows);
@@ -319,53 +528,128 @@ export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
 
   const headers = rows[headerRowIdx].map((h) => normalizeHeader(String(h ?? '')));
 
-  const findCol = (patterns: RegExp[]): number => {
+  const findCol = (patterns: RegExp[], exclude?: RegExp): number => {
     for (const pat of patterns) {
-      const idx = headers.findIndex((h) => pat.test(h));
+      const idx = headers.findIndex((h) => pat.test(h) && (!exclude || !exclude.test(h)));
       if (idx !== -1) return idx;
     }
     return -1;
   };
 
+  // 1. Prefer content-based detection of the actual /MQC/ registration number column first
+  // so headers like "Alamat Pengiriman Sertifikat" can NEVER be mistaken for No. Registrasi.
+  let regNumberCol = inferRegNumberColumnFromContent(rows, headerRowIdx + 1, headers);
+
+  // 2. Fallback to strict header matching (explicitly excluding alamat/link/tanggal/etc.)
+  if (regNumberCol === -1) {
+    regNumberCol = findCol(
+      [
+        /\bno\b.*\breg/,
+        /\bnomor\b.*\breg/,
+        /\bno\b.*\bsurat/,
+        /\bnomor\b.*\bsurat/,
+        /\bno\b.*\bsertif/,
+        /\bnomor\b.*\bsertif/,
+        /\bno\b.*\bmqc/,
+        /\bkode\b.*\bsertif/,
+        /registration\s*(no|number)/,
+        /^registration$/,
+        /^nomor$/,
+      ],
+      EXCLUDED_REG_HEADER_RE
+    );
+  }
+
+  let birthNameCol = findCol(
+    [
+      /nama.*lahir/,
+      /nama.*mualaf/,
+      /nama.*lengkap/,
+      /nama.*asli/,
+      /nama.*sebelum/,
+      /nama.*peserta/,
+      /nama.*ktp/,
+      /nama.*sesuai/,
+      /birth.*name/,
+      /^nama$/,
+      /^mualaf$/,
+    ],
+    EXCLUDED_NAME_HEADER_RE
+  );
+  if (birthNameCol === -1) {
+    birthNameCol = inferBirthNameColumnFromHeadersOrContent(
+      headers,
+      rows,
+      headerRowIdx + 1,
+      regNumberCol
+    );
+  }
+
   const colIdx = {
-    regNumber: findCol([
-      /no.*reg/,
-      /nomor.*reg/,
-      /no.*surat/,
-      /nomor.*surat/,
-      /no.*sertifikat/,
-      /nomor.*sertifikat/,
-      /registration/,
-    ]),
+    regNumber: regNumberCol,
     issueDate: findCol([/tgl.*terbit/, /tanggal.*terbit/, /issue.*date/]),
     ikrarDate: findCol([
       /tgl.*ikrar/,
       /tanggal.*ikrar/,
       /tgl.*syahadat/,
       /tanggal.*syahadat/,
+      /tgl.*masuk.*islam/,
+      /tanggal.*masuk.*islam/,
+      /masuk.*islam/,
       /hari.*tanggal/,
       /ikrar.*date/,
       /^tanggal$/,
       /^tgl$/,
-    ]),
+    ], /tempat|lokasi/),
     regionalCode: findCol([/kode.*reg/, /^regional$/, /cabang/, /mqc.*reg/]),
-    ikrarLocation: findCol([/lokasi.*ikrar/, /tempat.*ikrar/, /lokasi/]),
-    birthName: findCol([/nama.*lahir/, /nama.*mualaf/, /nama.*lengkap/, /birth.*name/, /^nama$/]),
+    ikrarLocation: findCol([
+      /lokasi.*ikrar/,
+      /tempat.*ikrar/,
+      /tempat.*masuk.*islam/,
+      /lokasi.*masuk.*islam/,
+      /tempat.*syahadat/,
+      /lokasi/,
+    ]),
+    birthName: birthNameCol,
     gender: findCol([/jenis.*kelamin/, /gender/, /kelamin/, /^jk$/, /^l\s*p$/]),
     nationality: findCol([/kewarganegaraan/, /nationality/, /warga.*negara/, /wni.*wna/]),
     country: findCol([/^negara$/, /negara.*asal/, /asal.*negara/, /country/]),
     ttlCombined: findCol([/^ttl$/, /tempat.*(tgl|tanggal).*lahir/]),
     birthPlace: findCol([/tempat.*lahir/, /place.*birth/]),
     birthDate: findCol([/tanggal.*lahir/, /tgl.*lahir/, /date.*birth/]),
-    address: findCol([/alamat/, /address/, /domisili/]),
-    formerReligion: findCol([/agama.*sebelum/, /agama.*asal/, /agama.*lama/, /former.*religion/, /^agama$/]),
-    idNumber: findCol([/nik/, /ktp/, /passport/, /paspor/, /sim/, /identitas/]),
+    address: findCol(
+      [
+        /^alamat$/,
+        /alamat.*lengkap/,
+        /alamat.*ktp/,
+        /alamat.*domisili/,
+        /alamat.*tinggal/,
+        /^address$/,
+        /alamat/,
+        /address/,
+        /domisili/,
+      ],
+      /email/
+    ),
+    formerReligion: findCol([
+      /agama.*sebelum/,
+      /agama.*asal/,
+      /agama.*lama/,
+      /former.*religion/,
+      /^agama$/,
+    ]),
+    idNumber: findCol([/nik/, /ktp/, /passport/, /paspor/, /sim/, /identitas/], /alamat|address/),
     pengurus: findCol([/pengurus/, /team/, /pembimbing/, /ustadz/, /petugas/]),
     saksi: findCol([/saksi/, /witness/]),
     kua: findCol([/kua/]),
     driveUrl: findCol([/drive/, /folder/, /dokumen/, /berkas/, /link/, /lampiran/]),
     createdAt: findCol([/waktu.*input/, /created/, /timestamp/, /tgl.*input/, /tanggal.*input/]),
   };
+
+  // Never allow regNumber column to collide with the address column
+  if (colIdx.regNumber !== -1 && colIdx.regNumber === colIdx.address) {
+    colIdx.regNumber = -1;
+  }
 
   const getCell = (row: string[], idx: number): string =>
     idx >= 0 && idx < row.length ? String(row[idx] ?? '').trim() : '';
@@ -377,7 +661,16 @@ export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
     if (!row || row.every((cell) => !String(cell ?? '').trim())) continue;
 
     const birthName = getCell(row, colIdx.birthName);
-    const regNumber = getCell(row, colIdx.regNumber);
+    let regNumber = getCell(row, colIdx.regNumber);
+
+    // Secondary row-level scan for an MQC registration number if column shifted or was blank
+    if (!regNumber || !isMqcRegNumberText(regNumber)) {
+      const mqcCell = row
+        .map((c) => String(c ?? '').trim())
+        .find((val) => isMqcRegNumberText(val));
+      if (mqcCell) regNumber = mqcCell;
+    }
+
     if (!birthName && !regNumber) continue;
 
     const regParsed = parseRegNumberCounters(regNumber);
@@ -401,7 +694,13 @@ export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
     const rawKua = getCell(row, colIdx.kua).toLowerCase();
     const showKuaColumn = rawKua ? rawKua === 'ya' || rawKua === 'yes' || rawKua === 'true' : true;
 
-    const driveUrl = getCell(row, colIdx.driveUrl);
+    const rawDriveCell = getCell(row, colIdx.driveUrl);
+    const detectedDriveUrl = /^https?:\/\//i.test(rawDriveCell)
+      ? rawDriveCell
+      : row
+          .map((cell) => String(cell ?? '').trim())
+          .find((val) => /^https?:\/\/(drive|docs)\.google\.com\//i.test(val)) ?? '';
+    const driveUrl = detectedDriveUrl;
     const createdAtRaw = getCell(row, colIdx.createdAt);
 
     let parsedBirthPlace = getCell(row, colIdx.birthPlace);
@@ -452,12 +751,33 @@ export function parseDataMualafValues(rows: string[][]): CertificateRecord[] {
     });
   }
 
-  return parsedRecords.reverse();
+  // Preserve sheet order if already newest-first (e.g. #605 at row 2 down to older rows);
+  // only reverse if the sheet is stored oldest-first (#1 at row 2 up to #605 at bottom).
+  const firstWithNum = parsedRecords.find((r) => typeof r.globalNumber === 'number');
+  const lastWithNum = [...parsedRecords].reverse().find((r) => typeof r.globalNumber === 'number');
+  const isAlreadyDescending =
+    firstWithNum?.globalNumber !== undefined &&
+    firstWithNum.globalNumber !== null &&
+    lastWithNum?.globalNumber !== undefined &&
+    lastWithNum.globalNumber !== null &&
+    firstWithNum.globalNumber > lastWithNum.globalNumber;
+
+  return isAlreadyDescending ? parsedRecords : parsedRecords.reverse();
 }
 
 export function parseUserSheetValues(rows: string[][]): PortalUserAccount[] {
   if (!Array.isArray(rows) || rows.length < 2) return [];
   const headers = rows[0].map((h) => normalizeHeader(String(h ?? '')));
+
+  // Guard: ignore website/CMS user tables (e.g. Data_Users with ID_User / Email / Penulis)
+  const hasPortalRegionalCol = headers.some((h) =>
+    /kode.*reg|^regional$|^cabang$|^wilayah$/.test(h)
+  );
+  const looksLikeCmsUsersTable =
+    headers.some((h) => /\bemail\b|foto.*profil|id.*user/.test(h)) && !hasPortalRegionalCol;
+  if (looksLikeCmsUsersTable) {
+    return [];
+  }
 
   const findCol = (patterns: RegExp[], fallback: number): number => {
     for (const pat of patterns) {
@@ -514,23 +834,78 @@ export async function fetchDataMualafFromGoogleApi(
   accessToken: string,
   spreadsheetId: string,
   sheetName: string = DEFAULT_DATA_SHEET_NAME
-): Promise<{ records: CertificateRecord[]; actualSheetName: string }> {
+): Promise<{
+  records: CertificateRecord[];
+  actualSheetName: string;
+  rawRowCount: number;
+  allSheetNames: string[];
+}> {
   const meta = await inspectSpreadsheetMetadata(accessToken, spreadsheetId);
-  const matched = meta.sheetNames.find(
-    (s) => s.trim().toLowerCase() === sheetName.trim().toLowerCase()
-  );
-  if (!matched) {
-    return { records: [], actualSheetName: sheetName };
+  const preferredTab = resolveBestSheetTab(meta.sheetNames, sheetName, 'data');
+  if (!preferredTab) {
+    return {
+      records: [],
+      actualSheetName: sheetName,
+      rawRowCount: 0,
+      allSheetNames: meta.sheetNames,
+    };
   }
 
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-    spreadsheetId
-  )}/values/${encodeURIComponent(`'${matched}'!A1:AZ5000`)}`;
+  const readTab = async (tabName: string): Promise<{ rows: string[][]; records: CertificateRecord[] }> => {
+    const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}/values/${encodeURIComponent(`'${tabName}'!A1:AZ10000`)}`;
+    const data = await sheetsFetchJson<{ values?: string[][] }>(url, accessToken);
+    const rows = data.values ?? [];
+    return { rows, records: parseDataMualafValues(rows) };
+  };
 
-  const data = await sheetsFetchJson<{ values?: string[][] }>(url, accessToken);
+  let bestTab = preferredTab;
+  const primary = await readTab(preferredTab);
+  let bestRecords = primary.records;
+  let bestRawCount = primary.rows.length;
+
+  // If the preferred tab has very few or 0 rows, automatically scan other non-User tabs in the spreadsheet
+  // so a spreadsheet whose 605+ records live on a differently named tab (e.g., "Database", "Form Responses 1", "2026") is always found!
+  const otherCandidateTabs = meta.sheetNames.filter(
+    (name) => name !== preferredTab && !/^user(s)?$|^akun$/i.test(name.trim())
+  );
+
+  if (bestRecords.length === 0 && otherCandidateTabs.length > 0) {
+    const rangesQuery = otherCandidateTabs
+      .slice(0, 8)
+      .map((name) => `ranges=${encodeURIComponent(`'${name}'!A1:AZ10000`)}`)
+      .join('&');
+    try {
+      const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values:batchGet?${rangesQuery}`;
+      const batchRes = await sheetsFetchJson<{
+        valueRanges?: { range?: string; values?: string[][] }[];
+      }>(batchUrl, accessToken);
+
+      const valueRanges = batchRes.valueRanges ?? [];
+      for (let i = 0; i < valueRanges.length; i += 1) {
+        const candidateName = otherCandidateTabs[i];
+        if (!candidateName) continue;
+        const rows = valueRanges[i]?.values ?? [];
+        const parsed = parseDataMualafValues(rows);
+        if (parsed.length > bestRecords.length) {
+          bestRecords = parsed;
+          bestTab = candidateName;
+          bestRawCount = rows.length;
+        }
+      }
+    } catch {
+      // Fallback gracefully to primary result if batchGet fails
+    }
+  }
+
   return {
-    records: parseDataMualafValues(data.values ?? []),
-    actualSheetName: matched,
+    records: bestRecords,
+    actualSheetName: bestTab,
+    rawRowCount: bestRawCount,
+    allSheetNames: meta.sheetNames,
   };
 }
 
@@ -540,9 +915,7 @@ export async function fetchPortalUsersFromGoogleApi(
   sheetName: string = DEFAULT_USER_SHEET_NAME
 ): Promise<{ users: PortalUserAccount[]; exists: boolean; actualSheetName: string }> {
   const meta = await inspectSpreadsheetMetadata(accessToken, spreadsheetId);
-  const matched = meta.sheetNames.find(
-    (s) => s.trim().toLowerCase() === sheetName.trim().toLowerCase()
-  );
+  const matched = resolveBestSheetTab(meta.sheetNames, sheetName, 'user');
   if (!matched) {
     return { users: [], exists: false, actualSheetName: sheetName };
   }
@@ -610,25 +983,55 @@ function parseCsvToRows(csvText: string): string[][] {
   return rows;
 }
 
+function isHtmlPayload(contentType: string, text: string): boolean {
+  const trimmed = text.trimStart();
+  return (
+    contentType.includes('text/html') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<HTML')
+  );
+}
+
 async function fetchPublicSheetCsvRows(
   spreadsheetId: string,
-  sheetName: string
+  sheetName?: string
 ): Promise<string[][] | null> {
-  const url = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
+  const sheetParam = sheetName ? `&sheet=${encodeURIComponent(sheetName)}` : '';
+  // CRITICAL: Always pass &headers=1 so Google gviz never merges top data rows into row 1!
+  const directUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
     spreadsheetId
-  )}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
-  const res = await fetch(url, { method: 'GET' });
-  if (!res.ok) return null;
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  const text = await res.text();
-  if (
-    contentType.includes('text/html') ||
-    text.trimStart().startsWith('<!DOCTYPE') ||
-    text.trimStart().startsWith('<html')
-  ) {
+  )}/gviz/tq?tqx=out:csv&headers=1${sheetParam}`;
+
+  // 1. Attempt direct browser fetch first
+  try {
+    const res = await fetch(directUrl, { method: 'GET' });
+    if (res.ok) {
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const text = await res.text();
+      if (!isHtmlPayload(contentType, text) && text.trim().length > 0) {
+        return parseCsvToRows(text);
+      }
+    }
+  } catch {
+    // Fall through to server-side proxy (handles CORS/redirect restrictions cleanly)
+  }
+
+  // 2. Fallback via server-side proxy (/api/sheets/public-csv)
+  try {
+    const proxyParams = new URLSearchParams({ spreadsheetId });
+    if (sheetName) proxyParams.set('sheet', sheetName);
+    const proxyRes = await fetch(`/api/sheets/public-csv?${proxyParams.toString()}`, {
+      method: 'GET',
+    });
+    if (!proxyRes.ok) return null;
+    const contentType = (proxyRes.headers.get('content-type') || '').toLowerCase();
+    const text = await proxyRes.text();
+    if (isHtmlPayload(contentType, text) || !text.trim()) return null;
+    return parseCsvToRows(text);
+  } catch {
     return null;
   }
-  return parseCsvToRows(text);
 }
 
 export async function fetchPublicMualafAndUsersFallback(
@@ -639,21 +1042,65 @@ export async function fetchPublicMualafAndUsersFallback(
   records: CertificateRecord[];
   users: PortalUserAccount[];
   reachable: boolean;
+  actualSheetName?: string;
 }> {
   try {
-    const [dataRows, userRows] = await Promise.all([
+    // Try configured tab, default first sheet, and common Indonesian MQC sheet tab names
+    const candidateTabNames = Array.from(
+      new Set([
+        dataSheetName,
+        '',
+        'Data_Mualaf',
+        'Data Mualaf',
+        'Database Mualaf',
+        'Database',
+        'Sertifikat',
+        'Form Responses 1',
+      ])
+    );
+
+    const [primaryDataRows, firstSheetRows, userRows] = await Promise.all([
       fetchPublicSheetCsvRows(spreadsheetId, dataSheetName),
+      fetchPublicSheetCsvRows(spreadsheetId),
       fetchPublicSheetCsvRows(spreadsheetId, userSheetName),
     ]);
 
-    if (!dataRows && !userRows) {
+    let bestRows: string[][] | null = primaryDataRows ?? firstSheetRows;
+    let bestRecords = primaryDataRows ? parseDataMualafValues(primaryDataRows) : [];
+    let bestTabName = dataSheetName;
+
+    if (firstSheetRows) {
+      const firstParsed = parseDataMualafValues(firstSheetRows);
+      if (firstParsed.length > bestRecords.length) {
+        bestRecords = firstParsed;
+        bestRows = firstSheetRows;
+        bestTabName = 'Tab Utama';
+      }
+    }
+
+    // If still 0 records, probe the remaining common tab names
+    if (bestRecords.length === 0) {
+      for (const tab of candidateTabNames.slice(2)) {
+        const rows = await fetchPublicSheetCsvRows(spreadsheetId, tab);
+        if (!rows) continue;
+        const parsed = parseDataMualafValues(rows);
+        if (parsed.length > bestRecords.length) {
+          bestRecords = parsed;
+          bestRows = rows;
+          bestTabName = tab;
+        }
+      }
+    }
+
+    if (!bestRows && !userRows) {
       return { records: [], users: [], reachable: false };
     }
 
     return {
-      records: dataRows ? parseDataMualafValues(dataRows) : [],
+      records: bestRecords,
       users: userRows ? parseUserSheetValues(userRows) : [],
       reachable: true,
+      actualSheetName: bestTabName,
     };
   } catch {
     return { records: [], users: [], reachable: false };
@@ -727,8 +1174,12 @@ function buildRecordRowByHeaders(
     if (/^no$|^no\s*urut$|^nomor\s*urut$/.test(h)) {
       return String(rowSeqNumber);
     }
+    if (/alamat|address|domisili/.test(h) && !/email/.test(h)) {
+      return addressClean;
+    }
     if (
-      /no.*reg|nomor.*reg|no.*surat|nomor.*surat|no.*sertifikat|nomor.*sertifikat|registration/.test(
+      !EXCLUDED_REG_HEADER_RE.test(h) &&
+      /\bno\b.*\breg|\bnomor\b.*\breg|\bno\b.*\bsurat|\bnomor\b.*\bsurat|\bno\b.*\bsertif|\bnomor\b.*\bsertif|\bno\b.*\bmqc|registration/.test(
         h
       )
     ) {
@@ -737,9 +1188,10 @@ function buildRecordRowByHeaders(
     }
     if (/tgl.*terbit|tanggal.*terbit|issue.*date/.test(h)) return cert.issueDate;
     if (
-      /tgl.*ikrar|tanggal.*ikrar|tgl.*syahadat|tanggal.*syahadat|hari.*tanggal|ikrar.*date|^tanggal$|^tgl$/.test(
+      /tgl.*ikrar|tanggal.*ikrar|tgl.*syahadat|tanggal.*syahadat|tgl.*masuk.*islam|tanggal.*masuk.*islam|hari.*tanggal|ikrar.*date|^tanggal$|^tgl$/.test(
         h
-      )
+      ) &&
+      !/tempat|lokasi/.test(h)
     ) {
       return cert.ikrarDate;
     }
@@ -747,7 +1199,10 @@ function buildRecordRowByHeaders(
     if (/^tahun$/.test(h)) return ikrarYear;
     if (/kode.*reg|^regional$|cabang|mqc.*reg/.test(h)) return cert.regionalCode;
     if (/wilayah|nama.*regional|daerah/.test(h)) return regionalName;
-    if (/lokasi.*ikrar|tempat.*ikrar|lokasi/.test(h)) return cert.ikrarLocation;
+    if (/lokasi.*ikrar|tempat.*ikrar|tempat.*masuk.*islam|lokasi.*masuk.*islam|lokasi/.test(h)) {
+      return cert.ikrarLocation;
+    }
+    if (/status.*verifikasi/.test(h)) return 'Terverifikasi';
     if (/nama.*lahir|nama.*mualaf|nama.*lengkap|birth.*name|^nama$/.test(h)) {
       matchedCoreField = true;
       return cert.birthName;

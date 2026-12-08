@@ -286,10 +286,18 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
                 <div className="flex items-center gap-2 min-w-0">
                   <Table2 className="w-4 h-4 text-mqc-700 shrink-0" />
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold text-slate-800 truncate">
-                      {sheetsConnected
-                        ? sheetsConfig.spreadsheetTitle || 'Google Sheets Terhubung'
-                        : 'Sinkronisasi Sheet User & Data_Mualaf'}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-semibold text-slate-800 truncate">
+                        {sheetsConnected
+                          ? sheetsConfig.spreadsheetTitle || 'Google Sheets Terhubung'
+                          : 'Sinkronisasi Sheet User & Data_Mualaf'}
+                      </span>
+                      {sheetsConnected && sheetsConfig.locked && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-mqc-800 bg-mqc-100 rounded-md shrink-0">
+                          <Lock className="w-2.5 h-2.5" />
+                          Terkunci
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-slate-500 truncate">
                       {sheetsConnected
@@ -323,7 +331,11 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
                     sheetsConnected ? 'px-3' : 'flex-1 px-3.5'
                   } inline-flex items-center justify-center gap-1.5 py-2 min-h-[38px] text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-xl transition-colors`}
                 >
-                  {sheetsConnected ? 'Atur Sheets' : 'Hubungkan Google Sheets'}
+                  {sheetsConnected
+                    ? sheetsConfig.locked
+                      ? 'Info Koneksi'
+                      : 'Atur Sheets'
+                    : 'Hubungkan Google Sheets'}
                 </button>
               </div>
             </div>

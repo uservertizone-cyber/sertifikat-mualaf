@@ -1,4 +1,8 @@
 import {
+  consumeAutoLockConfigFromUrl,
+  getDeploymentLockedSheetsConfig,
+} from '../config/sheetsDefaults';
+import {
   DEFAULT_PUSAT_ACCESS_CODE,
   INITIAL_GLOBAL_COUNTER,
   SEED_REGIONALS,
@@ -51,52 +55,98 @@ export function savePortalSession(session: PortalSession | null): void {
   sessionStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(session));
 }
 
+let loadedFromAutoLockLink = false;
+
+export function wasLoadedFromAutoLockLink(): boolean {
+  return loadedFromAutoLockLink;
+}
+
 export function loadSheetsConfig(): SheetsSyncConfig {
+  let savedLocal: Partial<SheetsSyncConfig> | null = null;
   try {
     const raw = localStorage.getItem(SHEETS_CONFIG_KEY);
-    if (!raw) {
-      return {
-        mode: 'google_api',
+    if (raw) {
+      savedLocal = JSON.parse(raw) as Partial<SheetsSyncConfig>;
+    }
+  } catch {
+    savedLocal = null;
+  }
+
+  // 1. Check deployment-locked defaults (Vercel Env Vars or src/config/sheetsDefaults.ts)
+  const deployment = getDeploymentLockedSheetsConfig();
+  if (deployment.config && deployment.isDeploymentLocked) {
+    const mergedLocked: SheetsSyncConfig = {
+      ...deployment.config,
+      spreadsheetTitle:
+        typeof savedLocal?.spreadsheetTitle === 'string' && savedLocal.spreadsheetTitle
+          ? savedLocal.spreadsheetTitle
+          : deployment.config.spreadsheetTitle,
+      lastSyncedAt:
+        typeof savedLocal?.lastSyncedAt === 'string' ? savedLocal.lastSyncedAt : undefined,
+      locked: true,
+    };
+    saveSheetsConfig(mergedLocked);
+    return mergedLocked;
+  }
+
+  // 2. Check one-time ?mqc_lock=... shareable auto-lock URL (for instant cross-device setup)
+  const urlLocked = consumeAutoLockConfigFromUrl();
+  if (urlLocked) {
+    loadedFromAutoLockLink = true;
+    saveSheetsConfig(urlLocked);
+    return urlLocked;
+  }
+
+  // 3. Fallback to saved localStorage config, or unlocked deployment defaults if present
+  const fallback = deployment.config;
+  if (!savedLocal) {
+    return (
+      fallback ?? {
+        mode: 'apps_script',
         spreadsheetId: '',
         spreadsheetTitle: '',
         dataSheetName: 'Data_Mualaf',
         userSheetName: 'User',
         webhookUrl: '',
         autoSync: true,
-      };
-    }
-    const parsed = JSON.parse(raw) as Partial<SheetsSyncConfig>;
-    return {
-      mode: parsed.mode === 'apps_script' ? 'apps_script' : 'google_api',
-      spreadsheetId: typeof parsed.spreadsheetId === 'string' ? parsed.spreadsheetId : '',
-      spreadsheetTitle: typeof parsed.spreadsheetTitle === 'string' ? parsed.spreadsheetTitle : '',
-      dataSheetName:
-        typeof parsed.dataSheetName === 'string' && parsed.dataSheetName.trim()
-          ? parsed.dataSheetName.trim()
-          : 'Data_Mualaf',
-      userSheetName:
-        typeof parsed.userSheetName === 'string' && parsed.userSheetName.trim()
-          ? parsed.userSheetName.trim()
-          : 'User',
-      webhookUrl: typeof parsed.webhookUrl === 'string' ? parsed.webhookUrl : '',
-      autoSync: typeof parsed.autoSync === 'boolean' ? parsed.autoSync : true,
-      lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : undefined,
-    };
-  } catch {
-    return {
-      mode: 'google_api',
-      spreadsheetId: '',
-      spreadsheetTitle: '',
-      dataSheetName: 'Data_Mualaf',
-      userSheetName: 'User',
-      webhookUrl: '',
-      autoSync: true,
-    };
+        locked: false,
+      }
+    );
   }
+
+  return {
+    mode: savedLocal.mode === 'google_api' ? 'google_api' : 'apps_script',
+    spreadsheetId:
+      typeof savedLocal.spreadsheetId === 'string' && savedLocal.spreadsheetId.trim()
+        ? savedLocal.spreadsheetId.trim()
+        : fallback?.spreadsheetId ?? '',
+    spreadsheetTitle:
+      typeof savedLocal.spreadsheetTitle === 'string' ? savedLocal.spreadsheetTitle : '',
+    dataSheetName:
+      typeof savedLocal.dataSheetName === 'string' && savedLocal.dataSheetName.trim()
+        ? savedLocal.dataSheetName.trim()
+        : fallback?.dataSheetName ?? 'Data_Mualaf',
+    userSheetName:
+      typeof savedLocal.userSheetName === 'string' && savedLocal.userSheetName.trim()
+        ? savedLocal.userSheetName.trim()
+        : fallback?.userSheetName ?? 'User',
+    webhookUrl:
+      typeof savedLocal.webhookUrl === 'string' && savedLocal.webhookUrl.trim()
+        ? savedLocal.webhookUrl.trim()
+        : fallback?.webhookUrl ?? '',
+    autoSync: typeof savedLocal.autoSync === 'boolean' ? savedLocal.autoSync : true,
+    locked: typeof savedLocal.locked === 'boolean' ? savedLocal.locked : false,
+    lastSyncedAt:
+      typeof savedLocal.lastSyncedAt === 'string' ? savedLocal.lastSyncedAt : undefined,
+  };
 }
 
 export function saveSheetsConfig(cfg: SheetsSyncConfig): void {
-  localStorage.setItem(SHEETS_CONFIG_KEY, JSON.stringify(cfg));
+  try {
+    localStorage.setItem(SHEETS_CONFIG_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function loadDraftForm(): CertificateFormData | null {

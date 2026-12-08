@@ -1,4 +1,9 @@
 import {
+  matchCertificatesWithDriveItems,
+  MQC_DRIVE_PARENT_FOLDER_ID,
+  type DriveArchiveItem,
+} from '../services/googleDrive';
+import {
   DEFAULT_DATA_SHEET_NAME,
   DEFAULT_USER_SHEET_NAME,
   parseDataMualafValues,
@@ -23,42 +28,117 @@ export interface SheetsSyncConfig {
   userSheetName: string;
   webhookUrl: string;
   autoSync: boolean;
+  locked?: boolean;
   lastSyncedAt?: string;
 }
 
-export const APPS_SCRIPT_TEMPLATE = `// MQC Certify — Sinkronisasi 2 Arah (Sheet: Data_Mualaf & User)
+export const APPS_SCRIPT_TEMPLATE = `// MQC Certify — Sinkronisasi 2 Arah (Sheet: Data_Mualaf & User + Link Drive)
 var DATA_SHEET = "Data_Mualaf";
 var USER_SHEET = "User";
+var DRIVE_FOLDER_ID = "${MQC_DRIVE_PARENT_FOLDER_ID}";
 
-function getOrCreateSheet(ss, name, headers) {
-  var sh = ss.getSheetByName(name);
-  if (!sh) {
-    sh = ss.insertSheet(name);
+function normKey(s) {
+  return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+function findOrCreateSheet(ss, preferredName, headers, isDataSheet) {
+  var sheets = ss.getSheets();
+  var prefNorm = normKey(preferredName);
+  var found = null;
+  for (var i = 0; i < sheets.length; i++) {
+    if (normKey(sheets[i].getName()) === prefNorm) {
+      found = sheets[i];
+      break;
+    }
   }
-  if (sh.getLastRow() === 0 && headers && headers.length > 0) {
-    sh.appendRow(headers);
+  // Jika tab Data_Mualaf kosong (<= 1 baris) atau belum ada, cari tab non-User dengan baris data terbanyak
+  if (isDataSheet && (!found || found.getLastRow() <= 1)) {
+    var bestSheet = found;
+    var bestRows = found ? found.getLastRow() : 0;
+    for (var j = 0; j < sheets.length; j++) {
+      var nm = sheets[j].getName().trim();
+      if (/^user(s)?$|^akun$/i.test(nm)) continue;
+      var lr = sheets[j].getLastRow();
+      if (lr > bestRows) {
+        bestRows = lr;
+        bestSheet = sheets[j];
+      }
+    }
+    if (bestSheet) found = bestSheet;
   }
-  return sh;
+  if (!found) {
+    found = ss.insertSheet(preferredName);
+  }
+  if (found.getLastRow() === 0 && headers && headers.length > 0) {
+    found.appendRow(headers);
+  }
+  return found;
+}
+
+function listDriveItemsSafe(folderId) {
+  var items = [];
+  try {
+    var root = DriveApp.getFolderById(folderId);
+    var subFolders = root.getFolders();
+    var containerFolders = [];
+    while (subFolders.hasNext() && items.length < 800) {
+      var f = subFolders.next();
+      items.push({ id: f.getId(), name: f.getName(), webViewLink: f.getUrl(), isFolder: true });
+      if (!/\\d+[_\\/\\-\\s]+MQC[_\\/\\-\\s]+/i.test(f.getName()) && containerFolders.length < 20) {
+        containerFolders.push(f);
+      }
+    }
+    var files = root.getFiles();
+    while (files.hasNext() && items.length < 800) {
+      var fl = files.next();
+      items.push({ id: fl.getId(), name: fl.getName(), webViewLink: fl.getUrl(), isFolder: false });
+    }
+    for (var k = 0; k < containerFolders.length && items.length < 1000; k++) {
+      var cf = containerFolders[k];
+      var nf = cf.getFolders();
+      while (nf.hasNext() && items.length < 1000) {
+        var sub = nf.next();
+        items.push({ id: sub.getId(), name: sub.getName(), webViewLink: sub.getUrl(), isFolder: true });
+      }
+      var nfl = cf.getFiles();
+      while (nfl.hasNext() && items.length < 1000) {
+        var sfl = nfl.next();
+        items.push({ id: sfl.getId(), name: sfl.getName(), webViewLink: sfl.getUrl(), isFolder: false });
+      }
+    }
+  } catch (err) {
+    // Abaikan jika izin DriveApp belum diberikan
+  }
+  return items;
 }
 
 function doGet(e) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var dataSh = getOrCreateSheet(ss, DATA_SHEET, [
+  var dataSh = findOrCreateSheet(ss, DATA_SHEET, [
     "No. Registrasi", "Tanggal Terbit", "Tanggal Ikrar", "Kode Regional",
     "Wilayah Regional", "Lokasi Ikrar", "Nama Lahir", "Jenis Kelamin",
     "Kewarganegaraan", "Tempat Lahir", "Tanggal Lahir", "Alamat",
     "Agama Sebelumnya", "NIK / SIM / Passport", "Pengurus", "Saksi",
     "Kolom KUA", "Link Google Drive", "Waktu Input"
-  ]);
-  var userSh = getOrCreateSheet(ss, USER_SHEET, [
+  ], true);
+  var userSh = findOrCreateSheet(ss, USER_SHEET, [
     "Kode_Regional", "Wilayah", "Role", "Nama_PIC", "Password", "Status"
-  ]);
+  ], false);
+
+  var allNames = ss.getSheets().map(function(s) { return s.getName(); });
+  var dataVals = dataSh.getDataRange().getDisplayValues();
+  var userVals = userSh.getDataRange().getDisplayValues();
 
   var payload = {
     status: "ok",
+    spreadsheetId: ss.getId(),
     spreadsheetTitle: ss.getName(),
-    dataMualaf: dataSh.getDataRange().getDisplayValues(),
-    users: userSh.getDataRange().getDisplayValues()
+    dataSheetName: dataSh.getName(),
+    userSheetName: userSh.getName(),
+    allSheetNames: allNames,
+    dataMualaf: dataVals,
+    users: userVals,
+    driveItems: listDriveItemsSafe(DRIVE_FOLDER_ID)
   };
 
   return ContentService
@@ -72,9 +152,9 @@ function doPost(e) {
   var action = body.action || "append_mualaf";
 
   if (action === "upsert_users" || action === "upsert_user") {
-    var userSh = getOrCreateSheet(ss, USER_SHEET, [
+    var userSh = findOrCreateSheet(ss, USER_SHEET, [
       "Kode_Regional", "Wilayah", "Role", "Nama_PIC", "Password", "Status"
-    ]);
+    ], false);
     var items = Array.isArray(body.users) ? body.users : (body.user ? [body.user] : []);
     var existing = userSh.getDataRange().getDisplayValues();
 
@@ -109,13 +189,13 @@ function doPost(e) {
       .setMimeType(ContentService.MimeType.JSON);
   }
 
-  var dataSh = getOrCreateSheet(ss, DATA_SHEET, [
+  var dataSh = findOrCreateSheet(ss, DATA_SHEET, [
     "No. Registrasi", "Tanggal Terbit", "Tanggal Ikrar", "Kode Regional",
     "Wilayah Regional", "Lokasi Ikrar", "Nama Lahir", "Jenis Kelamin",
     "Kewarganegaraan", "Tempat Lahir", "Tanggal Lahir", "Alamat",
     "Agama Sebelumnya", "NIK / SIM / Passport", "Pengurus", "Saksi",
     "Kolom KUA", "Link Google Drive", "Waktu Input"
-  ]);
+  ], true);
   var rows = Array.isArray(body.rows) ? body.rows : [body];
 
   rows.forEach(function(item) {
@@ -147,10 +227,69 @@ function doPost(e) {
     .setMimeType(ContentService.MimeType.JSON);
 }`;
 
+function normalizeSheetMatrix(input: unknown): string[][] {
+  if (!Array.isArray(input) || input.length === 0) return [];
+  if (Array.isArray(input[0])) {
+    return (input as unknown[][]).map((row) =>
+      Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : []
+    );
+  }
+  // Support Apps Script returning array of plain objects (e.g. [{ "No. Registrasi": "...", ... }])
+  if (typeof input[0] === 'object' && input[0] !== null) {
+    const objRows = input as Record<string, unknown>[];
+    const headerSet = new Set<string>();
+    for (const r of objRows.slice(0, 20)) {
+      Object.keys(r).forEach((k) => headerSet.add(k));
+    }
+    const headers = Array.from(headerSet);
+    return [
+      headers,
+      ...objRows.map((r) => headers.map((h) => String(r[h] ?? ''))),
+    ];
+  }
+  return [];
+}
+
+async function fetchAppsScriptTextWithFallback(cleanUrl: string): Promise<string> {
+  // 1. Direct browser fetch first
+  try {
+    const res = await fetch(cleanUrl, { method: 'GET', redirect: 'follow' });
+    if (res.ok) {
+      return await res.text();
+    }
+  } catch {
+    // Fall through to server-side proxy to bypass browser CORS/302 restrictions
+  }
+
+  // 2. Server-side proxy fallback (/api/sheets/apps-script)
+  const proxyRes = await fetch(
+    `/api/sheets/apps-script?url=${encodeURIComponent(cleanUrl)}`,
+    { method: 'GET' }
+  );
+  if (!proxyRes.ok) {
+    let errText = '';
+    try {
+      const errJson = (await proxyRes.json()) as { error?: string };
+      errText = errJson.error || '';
+    } catch {
+      // ignore
+    }
+    throw new Error(
+      errText || `Gagal membaca data dari Google Sheets Web App (HTTP ${proxyRes.status}).`
+    );
+  }
+  return await proxyRes.text();
+}
+
 export async function fetchAllFromAppsScript(webhookUrl: string): Promise<{
+  spreadsheetId?: string;
+  dataSheetName?: string;
+  userSheetName?: string;
   title: string;
   records: CertificateRecord[];
   users: PortalUserAccount[];
+  matchedDriveCount: number;
+  rawRowCount: number;
 }> {
   const cleanUrl = webhookUrl.trim();
   if (!cleanUrl || !/^https:\/\/script\.google\.com\//i.test(cleanUrl)) {
@@ -158,22 +297,82 @@ export async function fetchAllFromAppsScript(webhookUrl: string): Promise<{
       'URL harus berasal dari Google Apps Script Web App (https://script.google.com/...).'
     );
   }
-
-  const res = await fetch(cleanUrl, { method: 'GET' });
-  if (!res.ok) {
-    throw new Error(`Gagal membaca data dari Google Sheets Web App (HTTP ${res.status}).`);
+  if (/\/dev(\?|$)/i.test(cleanUrl)) {
+    throw new Error(
+      'URL Apps Script masih berakhiran "/dev". Gunakan URL deployment produksi yang berakhiran "/exec" dengan akses "Siapa saja (Anyone)".'
+    );
   }
 
-  const json = (await res.json()) as {
+  const rawText = await fetchAppsScriptTextWithFallback(cleanUrl);
+  const trimmed = rawText.trimStart();
+  if (
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<HTML')
+  ) {
+    throw new Error(
+      'Apps Script mengembalikan halaman login/HTML, bukan data JSON. Pastikan di Apps Script Anda sudah klik Terapkan → Deployment Baru → Aplikasi Web, set "Yang memiliki akses" ke "Siapa saja (Anyone)", dan tempel URL /exec terbaru.'
+    );
+  }
+
+  let json: {
+    spreadsheetId?: string;
     spreadsheetTitle?: string;
-    dataMualaf?: string[][];
-    users?: string[][];
+    dataSheetName?: string;
+    userSheetName?: string;
+    dataMualaf?: unknown;
+    data?: unknown;
+    rows?: unknown;
+    records?: unknown;
+    values?: unknown;
+    users?: unknown;
+    driveItems?: DriveArchiveItem[];
+    error?: string;
   };
+  try {
+    json = JSON.parse(rawText);
+  } catch {
+    throw new Error(
+      'Respons dari Apps Script tidak berformat JSON valid. Perbarui kode Apps Script menggunakan tombol "Salin Script 2 Arah" lalu lakukan Deployment Baru.'
+    );
+  }
+
+  if (json.error) {
+    throw new Error(`Apps Script melaporkan kesalahan: ${json.error}`);
+  }
+
+  const rawDataMatrix = normalizeSheetMatrix(
+    json.dataMualaf ?? json.data ?? json.rows ?? json.records ?? json.values ?? []
+  );
+  const rawUserMatrix = normalizeSheetMatrix(json.users ?? []);
+
+  let records = parseDataMualafValues(rawDataMatrix);
+  let matchedDriveCount = 0;
+
+  if (Array.isArray(json.driveItems) && json.driveItems.length > 0 && records.length > 0) {
+    const driveMap = matchCertificatesWithDriveItems(records, json.driveItems);
+    records = records.map((rec) => {
+      if (rec.driveFolderUrl) return rec;
+      const found = driveMap.get(rec.id);
+      if (!found) return rec;
+      matchedDriveCount += 1;
+      return {
+        ...rec,
+        driveFolderId: found.id,
+        driveFolderUrl: found.webViewLink,
+      };
+    });
+  }
 
   return {
+    spreadsheetId: json.spreadsheetId || undefined,
+    dataSheetName: json.dataSheetName || undefined,
+    userSheetName: json.userSheetName || undefined,
     title: json.spreadsheetTitle || 'Spreadsheet MQC',
-    records: parseDataMualafValues(json.dataMualaf ?? []),
-    users: parseUserSheetValues(json.users ?? []),
+    records,
+    users: parseUserSheetValues(rawUserMatrix),
+    matchedDriveCount,
+    rawRowCount: rawDataMatrix.length,
   };
 }
 
@@ -249,14 +448,20 @@ export function mergeSyncedSheetData(
   sheetRecords: CertificateRecord[],
   sheetUsers: PortalUserAccount[]
 ): MqcDatabase {
-  // 1. Merge certificates by registrationNumber (sheet rows take precedence for shared reg numbers, preserve local-only drafts/photos)
+  // 1. Index existing records to preserve local-only photos & Drive links
   const localByReg = new Map<string, CertificateRecord>();
+  const localByNameKey = new Map<string, CertificateRecord>();
   for (const cert of prev.certificates) {
-    const key = (cert.registrationNumber || cert.id).trim().toUpperCase();
-    localByReg.set(key, cert);
+    const regKey = (cert.registrationNumber || cert.id).trim().toUpperCase();
+    localByReg.set(regKey, cert);
+    const nameKey = `${(cert.birthName || '').trim().toUpperCase()}|${(cert.idNumber || '').trim().toUpperCase()}`;
+    if (cert.birthName.trim()) {
+      localByNameKey.set(nameKey, cert);
+    }
   }
 
   const seenKeys = new Set<string>();
+  const seenNameKeys = new Set<string>();
   const usedIds = new Set<string>();
   const makeUniqueId = (candidate: string): string => {
     const base = candidate || `mqc-${Date.now()}`;
@@ -274,12 +479,19 @@ export function mergeSyncedSheetData(
   };
 
   const mergedCertificates: CertificateRecord[] = [];
+  const hasFreshSheetData = sheetRecords.length > 0;
 
   for (const sheetCert of sheetRecords) {
     const key = (sheetCert.registrationNumber || sheetCert.id).trim().toUpperCase();
+    const nameKey = `${(sheetCert.birthName || '').trim().toUpperCase()}|${(sheetCert.idNumber || '').trim().toUpperCase()}`;
     const firstMatchForKey = !seenKeys.has(key);
     seenKeys.add(key);
-    const localMatch = firstMatchForKey ? localByReg.get(key) : undefined;
+    if (sheetCert.birthName.trim()) {
+      seenNameKeys.add(nameKey);
+    }
+    const localMatch = firstMatchForKey
+      ? localByReg.get(key) ?? localByNameKey.get(nameKey)
+      : undefined;
     mergedCertificates.push({
       ...sheetCert,
       id: makeUniqueId(localMatch?.id || sheetCert.id),
@@ -292,8 +504,14 @@ export function mergeSyncedSheetData(
   }
 
   for (const localCert of prev.certificates) {
+    // When a fresh authoritative pull from Google Sheets succeeded, drop stale previous 'sheet' rows
+    // so corrected column parsing or deleted spreadsheet rows take effect cleanly.
+    if (hasFreshSheetData && localCert.source === 'sheet') {
+      continue;
+    }
     const key = (localCert.registrationNumber || localCert.id).trim().toUpperCase();
-    if (!seenKeys.has(key)) {
+    const nameKey = `${(localCert.birthName || '').trim().toUpperCase()}|${(localCert.idNumber || '').trim().toUpperCase()}`;
+    if (!seenKeys.has(key) && !(localCert.birthName.trim() && seenNameKeys.has(nameKey))) {
       mergedCertificates.push({
         ...localCert,
         id: makeUniqueId(localCert.id),
