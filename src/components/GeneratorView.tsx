@@ -7,6 +7,7 @@ import {
   CloudUpload,
   Download,
   Edit3,
+  ExternalLink,
   Eye,
   FileEdit,
   FileText,
@@ -16,6 +17,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  Mail,
   MessageCircle,
   Paperclip,
   Printer,
@@ -34,7 +36,12 @@ import {
   type CertificateValidationIssue,
   type CertificateValidationResult,
 } from '../services/certificateAiValidator';
-import { buildDriveFolderName } from '../services/googleDrive';
+import {
+  buildDriveFolderName,
+  GCP_OAUTH_AUDIENCE_URL,
+  isEmailAuthorizedForRegional,
+  parseAllowedGoogleEmails,
+} from '../services/googleDrive';
 import type {
   CertificateFormData,
   CertificateRecord,
@@ -80,8 +87,12 @@ interface GeneratorViewProps {
   driveUserEmail: string | null;
   driveHasToken: boolean;
   isSigningInDrive: boolean;
-  onSignInDrive: () => void;
+  oauthAccessBlocked?: boolean;
+  appsScriptDriveReady?: boolean;
+  isPusat?: boolean;
+  onSignInDrive: (loginHint?: string) => void;
   onSignOutDrive: () => void;
+  onOpenSheetsModal?: () => void;
   attachments: DriveDocumentAttachments;
   onChangeAttachments: (next: DriveDocumentAttachments) => void;
 }
@@ -111,8 +122,12 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
   driveUserEmail,
   driveHasToken,
   isSigningInDrive,
+  oauthAccessBlocked = false,
+  appsScriptDriveReady = false,
+  isPusat = false,
   onSignInDrive,
   onSignOutDrive,
+  onOpenSheetsModal,
   attachments,
   onChangeAttachments,
 }) => {
@@ -202,6 +217,17 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
   const targetDriveFolderName = useMemo(
     () => buildDriveFolderName(effectiveRegNumber, formData.birthName),
     [effectiveRegNumber, formData.birthName]
+  );
+
+  const activeRegionalGoogleEmail = selectedRegional?.googleEmail?.trim() || '';
+  const primaryRegionalGoogleEmail = useMemo(
+    () => parseAllowedGoogleEmails(activeRegionalGoogleEmail)[0],
+    [activeRegionalGoogleEmail]
+  );
+  const isCurrentGoogleEmailAllowed = useMemo(
+    () =>
+      isPusat || isEmailAuthorizedForRegional(driveUserEmail, activeRegionalGoogleEmail),
+    [isPusat, driveUserEmail, activeRegionalGoogleEmail]
   );
 
   const activeScale = zoomMode === 'fit' ? fitScale : 1;
@@ -1165,31 +1191,125 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
                   </div>
                 </div>
 
+                {activeRegionalGoogleEmail && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-mqc-900 bg-white/80 border border-mqc-200/80 rounded-xl px-2.5 py-1.5">
+                    <Mail className="w-3.5 h-3.5 text-mqc-700 shrink-0" />
+                    <span className="truncate">
+                      Akun Google Regional <strong>{selectedRegional?.code}</strong>:{' '}
+                      <strong className="font-mono">{activeRegionalGoogleEmail}</strong>
+                    </span>
+                  </div>
+                )}
+
                 {driveHasToken && driveUserEmail ? (
-                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-mqc-200/70">
-                    <div className="text-xs text-slate-700 truncate">
-                      Terhubung: <strong className="text-mqc-900">{driveUserEmail}</strong>
+                  <div className="space-y-2 pt-2 border-t border-mqc-200/70">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs text-slate-700 truncate">
+                        Terhubung: <strong className="text-mqc-900">{driveUserEmail}</strong>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onSignOutDrive}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                      >
+                        <LogOut className="w-3 h-3" />
+                        Putuskan
+                      </button>
+                    </div>
+                    {!isCurrentGoogleEmailAllowed && (
+                      <div className="p-2.5 bg-amber-50 border border-amber-300 rounded-xl space-y-2 text-[11px] text-amber-950">
+                        <div className="flex items-start gap-1.5 font-semibold">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                          <span>
+                            Akun <strong>{driveUserEmail}</strong> tidak terdaftar untuk unggah
+                            Drive Regional <strong>{selectedRegional?.code}</strong>. Gunakan akun{' '}
+                            <strong>{activeRegionalGoogleEmail}</strong>.
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isSigningInDrive}
+                          onClick={() => onSignInDrive(primaryRegionalGoogleEmail)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg disabled:opacity-60"
+                        >
+                          Ganti ke Akun Regional
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : appsScriptDriveReady ? (
+                  <div className="pt-2 border-t border-mqc-200/70 space-y-2">
+                    <div className="p-2.5 bg-emerald-50/90 border border-emerald-200 rounded-xl flex items-start gap-2 text-[11px] text-emerald-950">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <div className="leading-relaxed">
+                        <strong className="block text-emerald-900">
+                          Upload Otomatis Apps Script Drive Aktif
+                        </strong>
+                        KTP, KK, SIM/Passport &amp; PDF sertifikat bisa langsung diunggah ke folder
+                        Drive MQC tanpa login Google (bebas Error 403).
+                      </div>
                     </div>
                     <button
                       type="button"
-                      onClick={onSignOutDrive}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
+                      disabled={isSigningInDrive}
+                      onClick={() => onSignInDrive(primaryRegionalGoogleEmail)}
+                      className="w-full px-3 py-2 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors disabled:opacity-60"
                     >
-                      <LogOut className="w-3 h-3" />
-                      Putuskan
+                      {isSigningInDrive
+                        ? 'Membuka Login Google...'
+                        : primaryRegionalGoogleEmail
+                          ? `Opsional: Masuk dengan Google (${primaryRegionalGoogleEmail})`
+                          : 'Opsional: Masuk dengan Akun Google Regional'}
                     </button>
                   </div>
                 ) : (
                   <div className="pt-1.5 space-y-2">
                     <p className="text-[11px] text-slate-600 leading-relaxed">
-                      Masuk dengan akun Google untuk membuat folder arsip otomatis &amp; mengunggah
-                      lampiran ke Google Drive MQC.
+                      Masuk dengan akun Google regional untuk membuat folder arsip otomatis &amp;
+                      mengunggah lampiran ke Google Drive MQC.
                     </p>
                     <GoogleSignInButton
-                      onClick={onSignInDrive}
+                      onClick={() => onSignInDrive(primaryRegionalGoogleEmail)}
                       loading={isSigningInDrive}
                       className="w-full"
                     />
+                  </div>
+                )}
+
+                {oauthAccessBlocked && (
+                  <div className="p-3 bg-amber-50 border border-amber-300/90 rounded-xl space-y-2 text-[11px] text-amber-950">
+                    <div className="flex items-start gap-1.5 font-bold text-amber-900">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
+                      <span>Login Google Diblokir (Error 403: access_denied)</span>
+                    </div>
+                    <p className="text-slate-700 leading-relaxed">
+                      Project OAuth masih dalam mode <strong>Testing</strong> sehingga akun Google
+                      regional belum diizinkan masuk. Ada <strong>2 cara perbaikan cepat</strong>: (1)
+                      klik <strong>Publish App</strong> atau tambahkan email regional di{' '}
+                      <strong>Test Users</strong> pada Google Cloud Audience, atau (2) aktifkan{' '}
+                      <strong>Apps Script Web App</strong> agar regional bisa langsung unggah
+                      KTP/KK/PDF tanpa login Google.
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      <a
+                        href={GCP_OAUTH_AUDIENCE_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg"
+                      >
+                        Buka OAuth Audience
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                      {onOpenSheetsModal && (
+                        <button
+                          type="button"
+                          onClick={onOpenSheetsModal}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-mqc-900 bg-white border border-mqc-300 hover:bg-mqc-50 rounded-lg"
+                        >
+                          Aktifkan Upload Tanpa Login (Apps Script)
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

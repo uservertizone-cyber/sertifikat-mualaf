@@ -12,11 +12,19 @@ import {
 } from '../services/googleSheets';
 import type {
   CertificateRecord,
+  DriveUploadedFileMeta,
   MqcDatabase,
   PortalUserAccount,
   Regional,
 } from '../types/mqc';
-import { formatNationalityLabel } from './certificateUtils';
+import {
+  formatIndonesianDateUppercase,
+  formatNationalityLabel,
+} from './certificateUtils';
+import {
+  loadUnsyncedVaultRecords,
+  removeRecordsFromUnsyncedVault,
+} from '../storage/mqcStorage';
 
 export type SheetsConnectionMode = 'google_api' | 'apps_script';
 
@@ -30,52 +38,129 @@ export interface SheetsSyncConfig {
   autoSync: boolean;
   locked?: boolean;
   lastSyncedAt?: string;
+  appsScriptSupportsDrive?: boolean;
 }
 
-export const APPS_SCRIPT_TEMPLATE = `// MQC Certify — Sinkronisasi 2 Arah (Sheet: Data_Mualaf & User + Link Drive)
-var DATA_SHEET = "Data_Mualaf";
-var USER_SHEET = "User";
-var DRIVE_FOLDER_ID = "${MQC_DRIVE_PARENT_FOLDER_ID}";
-
-function normKey(s) {
-  return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+export class AppsScriptDriveOutdatedError extends Error {
+  constructor(message?: string) {
+    super(
+      message ||
+        'Apps Script Web App yang sedang terhubung masih versi lama sehingga belum memiliki fungsi buat folder & unggah Google Drive. Perbarui kode Apps Script ke v3 lalu pilih Kelola Deployment → Versi Baru.'
+    );
+    this.name = 'AppsScriptDriveOutdatedError';
+  }
 }
 
-function findOrCreateSheet(ss, preferredName, headers, isDataSheet) {
-  var sheets = ss.getSheets();
-  var prefNorm = normKey(preferredName);
-  var found = null;
-  for (var i = 0; i < sheets.length; i++) {
-    if (normKey(sheets[i].getName()) === prefNorm) {
-      found = sheets[i];
-      break;
+export const APPS_SCRIPT_TEMPLATE = `// ============================================================================
+// GOOGLE APPS SCRIPT: INTEGRASI REAL-TIME 1 SPREADSHEET (4 SHEET) & GOOGLE DRIVE
+// MUALAF QURAN CENTER (MQC) INDONESIA - mualaf.net + MQC Certify (Sertifikat)
+// ============================================================================
+// Folder Google Drive MQC untuk Upload Foto/Media Berita & Campaign (mualaf.net):
+const DRIVE_FOLDER_ID = '1bVCJXSQEgA8uHXcoqOuJ4zdBP5gW67nT';
+
+// Folder Google Drive Arsip Sertifikat Mualaf (MQC Certify):
+const CERTIFY_DRIVE_FOLDER_ID = '${MQC_DRIVE_PARENT_FOLDER_ID}';
+const CERTIFY_USER_SHEET = 'User';
+const SCRIPT_VERSION = 3;
+
+const SHEET_NAMES = {
+  USERS: 'Data_Users',
+  MUALAF: 'Data_Mualaf',
+  BERITA: 'Data_Berita',
+  CAMPAIGN: 'Data_Campaign'
+};
+
+// Jalankan fungsi ini 1x dari editor Apps Script untuk membuat ke-4 Sheet otomatis:
+function setupDatabaseMQC() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  ensureFourSheetsExist(ss);
+}
+
+function ensureFourSheetsExist(ss) {
+  var defaults = [
+    {
+      name: SHEET_NAMES.USERS,
+      headers: ['ID_User', 'Nama_Lengkap', 'Email', 'Password', 'Role', 'Foto_Profil', 'Status'],
+      seed: [
+        ['USR-001', 'Ust. Ahmad Syauqi', 'admin@mqc.id', 'admin123', 'Admin', 'https://images.unsplash.com/photo-1472099645785-5658abf4ff4e?auto=format&fit=facearea&facepad=2&w=256&h=256&q=80', 'Aktif'],
+        ['USR-002', 'M. Fatih (Relawan)', 'mfatih@mqc.id', 'penulis123', 'Penulis', 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=facearea&facepad=2&w=256&h=256&q=80', 'Aktif'],
+        ['USR-003', 'Tim Media Regional', 'redaksi@mqc.id', 'redaksi123', 'Penulis', 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=facearea&facepad=2&w=256&h=256&q=80', 'Aktif']
+      ]
+    },
+    {
+      name: SHEET_NAMES.MUALAF,
+      headers: ['Registration Number', 'Nama Lahir', 'Tempat Lahir', 'Tanggal Lahir', 'Alamat', 'Agama Sebelumnya', 'NIK/SIM/PASSPORT No.', 'Tanggal Masuk Islam', 'Tempat Masuk Islam', 'Status Verifikasi'],
+      seed: []
+    },
+    {
+      name: SHEET_NAMES.BERITA,
+      headers: ['ID Artikel', 'Judul Artikel', 'Kategori', 'Penulis', 'Tanggal', 'Status', 'Views', 'URL Cover (Google Drive)', 'Ringkasan (Excerpt)', 'Konten HTML'],
+      seed: []
+    },
+    {
+      name: SHEET_NAMES.CAMPAIGN,
+      headers: ['ID Campaign', 'Judul Program Campaign', 'Kategori', 'Tema Warna', 'Status', 'Dana Terkumpul (Rp)', 'Target Dana (Rp)', 'Jumlah Donatur', 'Sisa Hari', 'URL Gambar Sampul (Google Drive)', 'Deskripsi Program (HTML)', 'Icon'],
+      seed: []
     }
-  }
-  // Jika tab Data_Mualaf kosong (<= 1 baris) atau belum ada, cari tab non-User dengan baris data terbanyak
-  if (isDataSheet && (!found || found.getLastRow() <= 1)) {
-    var bestSheet = found;
-    var bestRows = found ? found.getLastRow() : 0;
-    for (var j = 0; j < sheets.length; j++) {
-      var nm = sheets[j].getName().trim();
-      if (/^user(s)?$|^akun$/i.test(nm)) continue;
-      var lr = sheets[j].getLastRow();
-      if (lr > bestRows) {
-        bestRows = lr;
-        bestSheet = sheets[j];
-      }
+  ];
+
+  defaults.forEach(function(cfg) {
+    var sheet = ss.getSheetByName(cfg.name);
+    if (!sheet) {
+      sheet = ss.insertSheet(cfg.name);
+      sheet.appendRow(cfg.headers);
+      sheet.setFrozenRows(1);
+      cfg.seed.forEach(function(r) { sheet.appendRow(r); });
+    } else if (sheet.getLastRow() === 0) {
+      sheet.appendRow(cfg.headers);
+      sheet.setFrozenRows(1);
+      cfg.seed.forEach(function(r) { sheet.appendRow(r); });
     }
-    if (bestSheet) found = bestSheet;
-  }
-  if (!found) {
-    found = ss.insertSheet(preferredName);
-  }
-  if (found.getLastRow() === 0 && headers && headers.length > 0) {
-    found.appendRow(headers);
-  }
-  return found;
+  });
 }
 
-function listDriveItemsSafe(folderId) {
+function getTargetSpreadsheet(optId) {
+  if (optId && optId.length > 15) {
+    try { return SpreadsheetApp.openById(optId); } catch (e) {}
+  }
+  return SpreadsheetApp.getActiveSpreadsheet();
+}
+
+function readSheetValues(ss, name) {
+  var sheet = ss.getSheetByName(name);
+  if (!sheet || sheet.getLastRow() === 0) return [];
+  return sheet.getDataRange().getDisplayValues();
+}
+
+function writeSheetValues(ss, name, values) {
+  if (!values || !values.length) return;
+  var sheet = ss.getSheetByName(name);
+  if (!sheet) sheet = ss.insertSheet(name);
+  sheet.clearContents();
+  sheet.getRange(1, 1, values.length, values[0].length).setValues(values);
+  sheet.setFrozenRows(1);
+}
+
+// ---- Tambahan Helper Khusus MQC Certify (Tidak mengganggu mualaf.net) ----
+function normCertifyHeader(h) {
+  return String(h || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function formatDateIdUpper(iso) {
+  var s = String(iso || '').trim();
+  var m = /^(\\d{4})-(\\d{2})-(\\d{2})/.exec(s);
+  if (!m) return s.toUpperCase();
+  var months = ['JANUARI','FEBRUARI','MARET','APRIL','MEI','JUNI','JULI','AGUSTUS','SEPTEMBER','OKTOBER','NOVEMBER','DESEMBER'];
+  var idx = Math.max(0, Math.min(11, Number(m[2]) - 1));
+  return m[3] + ' ' + months[idx] + ' ' + m[1];
+}
+
+function extractGlobalSeq(reg) {
+  var m = /(?:^|[^\\d])(\\d+)\\s*\\/\\s*MQC\\s*\\//i.exec(String(reg || ''));
+  return m ? Number(m[1]) : null;
+}
+
+function listCertifyDriveItemsSafe(folderId) {
   var items = [];
   try {
     var root = DriveApp.getFolderById(folderId);
@@ -106,125 +191,308 @@ function listDriveItemsSafe(folderId) {
         items.push({ id: sfl.getId(), name: sfl.getName(), webViewLink: sfl.getUrl(), isFolder: false });
       }
     }
-  } catch (err) {
-    // Abaikan jika izin DriveApp belum diberikan
-  }
+  } catch (err) {}
   return items;
 }
 
+function buildCertifyMualafRow(headers, item, rowSeq) {
+  var idClean = String(item.idNumber || '').trim();
+  var safeId = /^\\d{12,}$/.test(idClean) ? "'" + idClean : idClean;
+  var addrClean = String(item.address || '').replace(/\\r?\\n/g, ' ').trim();
+  var natVal = item.nationality === 'WNA'
+    ? (item.nationalityLabel || item.countryName || 'WNA')
+    : 'WNI';
+
+  return headers.map(function(rawH) {
+    var h = normCertifyHeader(rawH);
+    if (!h) return '';
+    if (/^no$|^no\\s*urut$|^nomor\\s*urut$/.test(h)) return String(rowSeq);
+    if (/alamat|address|domisili/.test(h) && !/email/.test(h)) return addrClean;
+    if (!/alamat|address|link|url|drive|tanggal|tgl|waktu|nama|tempat|lokasi|agama|nik|ktp/.test(h) &&
+        /\\bno\\b.*\\breg|\\bnomor\\b.*\\breg|\\bno\\b.*\\bsurat|\\bno\\b.*\\bsertif|registration/.test(h)) {
+      return item.registrationNumber || '';
+    }
+    if (/tgl.*terbit|tanggal.*terbit|issue.*date/.test(h)) return item.issueDate || '';
+    if (/tgl.*masuk.*islam|tanggal.*masuk.*islam/.test(h) && !/tempat|lokasi/.test(h)) {
+      return formatDateIdUpper(item.ikrarDate || item.issueDate);
+    }
+    if (/tgl.*ikrar|tanggal.*ikrar|tgl.*syahadat|tanggal.*syahadat|ikrar.*date|^tanggal$|^tgl$/.test(h) && !/tempat|lokasi/.test(h)) {
+      return item.ikrarDate || '';
+    }
+    if (/kode.*reg|^regional$|cabang/.test(h)) return item.regionalCode || '';
+    if (/wilayah|nama.*regional|daerah/.test(h)) return item.regionalName || '';
+    if (/lokasi.*ikrar|tempat.*ikrar|tempat.*masuk.*islam|lokasi.*masuk.*islam|lokasi/.test(h)) {
+      return item.ikrarLocation || '';
+    }
+    if (/status.*verifikasi/.test(h)) return 'Terverifikasi';
+    if (/nama.*lahir|nama.*mualaf|nama.*lengkap|birth.*name|^nama$/.test(h)) {
+      return item.birthName || '';
+    }
+    if (/jenis.*kelamin|gender|kelamin|^jk$/.test(h)) return item.gender || '-';
+    if (/kewarganegaraan|nationality|warga.*negara|wni.*wna/.test(h)) return natVal;
+    if (/^negara$|country/.test(h)) return item.countryName || 'Indonesia';
+    if (/tempat.*lahir|place.*birth/.test(h)) return item.birthPlace || '';
+    if (/tanggal.*lahir|tgl.*lahir|date.*birth/.test(h)) return item.birthDateText || '';
+    if (/agama/.test(h)) return item.formerReligion || '';
+    if (/nik|ktp|passport|paspor|sim|identitas/.test(h)) return safeId;
+    if (/pengurus|team|pembimbing|ustadz/.test(h)) return item.pengurusName || '';
+    if (/saksi|witness/.test(h)) return item.saksiName || '';
+    if (/kua/.test(h)) return item.showKuaColumn ? 'Ya' : 'Tidak';
+    if (/drive|folder|link|lampiran/.test(h)) return item.driveFolderUrl || '';
+    if (/waktu.*input|created|timestamp/.test(h)) return item.createdAt || new Date().toISOString();
+    return '';
+  });
+}
+
 function doGet(e) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var dataSh = findOrCreateSheet(ss, DATA_SHEET, [
-    "No. Registrasi", "Tanggal Terbit", "Tanggal Ikrar", "Kode Regional",
-    "Wilayah Regional", "Lokasi Ikrar", "Nama Lahir", "Jenis Kelamin",
-    "Kewarganegaraan", "Tempat Lahir", "Tanggal Lahir", "Alamat",
-    "Agama Sebelumnya", "NIK / SIM / Passport", "Pengurus", "Saksi",
-    "Kolom KUA", "Link Google Drive", "Waktu Input"
-  ], true);
-  var userSh = findOrCreateSheet(ss, USER_SHEET, [
-    "Kode_Regional", "Wilayah", "Role", "Nama_PIC", "Password", "Status"
-  ], false);
-
-  var allNames = ss.getSheets().map(function(s) { return s.getName(); });
-  var dataVals = dataSh.getDataRange().getDisplayValues();
-  var userVals = userSh.getDataRange().getDisplayValues();
-
-  var payload = {
-    status: "ok",
-    spreadsheetId: ss.getId(),
-    spreadsheetTitle: ss.getName(),
-    dataSheetName: dataSh.getName(),
-    userSheetName: userSh.getName(),
-    allSheetNames: allNames,
-    dataMualaf: dataVals,
-    users: userVals,
-    driveItems: listDriveItemsSafe(DRIVE_FOLDER_ID)
-  };
-
-  return ContentService
-    .createTextOutput(JSON.stringify(payload))
-    .setMimeType(ContentService.MimeType.JSON);
+  try {
+    var ss = getTargetSpreadsheet(e && e.parameter ? e.parameter.spreadsheetId : '');
+    ensureFourSheetsExist(ss);
+    var mualafVals = readSheetValues(ss, SHEET_NAMES.MUALAF);
+    var result = {
+      // Field asli mualaf.net (tidak diubah):
+      status: 'ok',
+      spreadsheetId: ss.getId(),
+      spreadsheetTitle: ss.getName(),
+      users: readSheetValues(ss, SHEET_NAMES.USERS),
+      mualaf: mualafVals,
+      berita: readSheetValues(ss, SHEET_NAMES.BERITA),
+      campaign: readSheetValues(ss, SHEET_NAMES.CAMPAIGN),
+      // Field tambahan untuk MQC Certify:
+      scriptVersion: SCRIPT_VERSION,
+      supportsDriveUpload: true,
+      dataSheetName: SHEET_NAMES.MUALAF,
+      userSheetName: CERTIFY_USER_SHEET,
+      dataMualaf: mualafVals,
+      portalUsers: readSheetValues(ss, CERTIFY_USER_SHEET),
+      driveItems: listCertifyDriveItemsSafe(CERTIFY_DRIVE_FOLDER_ID)
+    };
+    return ContentService.createTextOutput(JSON.stringify(result))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ status: 'error', message: err.toString() }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
 }
 
 function doPost(e) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var body = JSON.parse(e.postData.contents || "{}");
-  var action = body.action || "append_mualaf";
+  try {
+    var body = JSON.parse(e.postData.contents || '{}');
+    var action = body.action || '';
+    var ss = getTargetSpreadsheet(body.spreadsheetId);
+    ensureFourSheetsExist(ss);
 
-  if (action === "upsert_users" || action === "upsert_user") {
-    var userSh = findOrCreateSheet(ss, USER_SHEET, [
-      "Kode_Regional", "Wilayah", "Role", "Nama_PIC", "Password", "Status"
-    ], false);
-    var items = Array.isArray(body.users) ? body.users : (body.user ? [body.user] : []);
-    var existing = userSh.getDataRange().getDisplayValues();
+    // ---- 1. Action asli mualaf.net (tidak diubah) ----
+    if (action === 'pullAll') {
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        spreadsheetId: ss.getId(),
+        spreadsheetTitle: ss.getName(),
+        users: readSheetValues(ss, SHEET_NAMES.USERS),
+        mualaf: readSheetValues(ss, SHEET_NAMES.MUALAF),
+        berita: readSheetValues(ss, SHEET_NAMES.BERITA),
+        campaign: readSheetValues(ss, SHEET_NAMES.CAMPAIGN)
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
 
-    items.forEach(function(u) {
-      var code = String(u.regionalCode || "").toUpperCase().trim();
-      if (!code) return;
-      var rowVals = [
-        code,
-        u.wilayah || code,
-        u.role || "regional",
-        u.pic || "-",
-        u.password || code,
-        u.active === false ? "Nonaktif" : "Aktif"
-      ];
-      var foundRow = -1;
-      for (var i = 1; i < existing.length; i++) {
-        if (String(existing[i][0] || "").toUpperCase().trim() === code) {
-          foundRow = i + 1;
+    if (action === 'syncSheet') {
+      writeSheetValues(ss, body.sheetName, body.values);
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        sheetName: body.sheetName,
+        rowsWritten: (body.values || []).length
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    if (action === 'syncAll') {
+      if (body.usersValues) writeSheetValues(ss, SHEET_NAMES.USERS, body.usersValues);
+      if (body.mualafValues) writeSheetValues(ss, SHEET_NAMES.MUALAF, body.mualafValues);
+      if (body.beritaValues) writeSheetValues(ss, SHEET_NAMES.BERITA, body.beritaValues);
+      if (body.campaignValues) writeSheetValues(ss, SHEET_NAMES.CAMPAIGN, body.campaignValues);
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        spreadsheetId: ss.getId(),
+        spreadsheetTitle: ss.getName()
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    if (action === 'uploadDrive') {
+      var folderId = body.driveFolderId || DRIVE_FOLDER_ID;
+      var folder = DriveApp.getFolderById(folderId);
+      var decoded = Utilities.base64Decode(body.base64Data);
+      var blob = Utilities.newBlob(decoded, body.mimeType || 'image/jpeg', body.fileName || ('MQC_' + Date.now() + '.jpg'));
+      var file = folder.createFile(blob);
+      if (body.description) file.setDescription(body.description);
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      var fileId = file.getId();
+      var fileUrl = (body.mimeType && body.mimeType.indexOf('video/') === 0)
+        ? ('https://drive.google.com/file/d/' + fileId + '/preview')
+        : ('https://lh3.googleusercontent.com/d/' + fileId);
+
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        fileId: fileId,
+        fileUrl: fileUrl
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // ---- 2. Action tambahan khusus MQC Certify (Buat Folder & Upload KTP/KK/PDF) ----
+    if (action === 'upload_drive_files') {
+      var parentId = body.parentFolderId || CERTIFY_DRIVE_FOLDER_ID;
+      var targetFolder = null;
+      try {
+        if (body.folderId) {
+          targetFolder = DriveApp.getFolderById(body.folderId);
+        } else {
+          var parentFolder = DriveApp.getFolderById(parentId);
+          var targetName = String(body.folderName || '').trim() || ('MQC_' + Date.now());
+          var existingFolders = parentFolder.getFoldersByName(targetName);
+          targetFolder = existingFolders.hasNext()
+            ? existingFolders.next()
+            : parentFolder.createFolder(targetName);
+        }
+      } catch (driveErr) {
+        return ContentService.createTextOutput(JSON.stringify({
+          status: 'error',
+          error: 'Izin Google Drive gagal (' + driveErr.toString() + '). Pastikan pemilik Apps Script memiliki akses Editor ke folder Arsip Sertifikat MQC.'
+        })).setMimeType(ContentService.MimeType.JSON);
+      }
+
+      var incomingFiles = Array.isArray(body.files) ? body.files : [];
+      var uploadedFiles = [];
+      incomingFiles.forEach(function(f) {
+        if (!f || !f.base64 || !f.name) return;
+        var bytes = Utilities.base64Decode(f.base64);
+        var fileBlob = Utilities.newBlob(bytes, f.mimeType || 'application/octet-stream', f.name);
+        var created = targetFolder.createFile(fileBlob);
+        uploadedFiles.push({
+          id: created.getId(),
+          label: f.label || f.name,
+          name: created.getName(),
+          webViewLink: created.getUrl()
+        });
+      });
+
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        scriptVersion: SCRIPT_VERSION,
+        folderId: targetFolder.getId(),
+        folderName: targetFolder.getName(),
+        folderUrl: targetFolder.getUrl(),
+        uploadedFiles: uploadedFiles
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // ---- 3. Action tambahan khusus MQC Certify (Tambah Data ke Data_Mualaf) ----
+    if (action === 'append_mualaf') {
+      var dataSh = ss.getSheetByName(SHEET_NAMES.MUALAF);
+      var lastCol = Math.max(1, dataSh.getLastColumn());
+      var headers = dataSh.getRange(1, 1, 1, lastCol).getDisplayValues()[0];
+      var existingVals = dataSh.getDataRange().getDisplayValues();
+
+      var regColIdx = 0;
+      for (var hc = 0; hc < headers.length; hc++) {
+        var nh = normCertifyHeader(headers[hc]);
+        if (/registration|\\bno\\b.*\\breg|\\bno\\b.*\\bsertif|\\bno\\b.*\\bsurat/.test(nh) && !/alamat|address/.test(nh)) {
+          regColIdx = hc;
           break;
         }
       }
-      if (foundRow > 0) {
-        userSh.getRange(foundRow, 1, 1, 6).setValues([rowVals]);
-      } else {
-        userSh.appendRow(rowVals);
-        existing.push(rowVals);
+      var existingRegs = {};
+      for (var er = 1; er < existingVals.length; er++) {
+        var rv = String(existingVals[er][regColIdx] || '').trim().toUpperCase();
+        if (rv) existingRegs[rv] = true;
       }
-    });
 
-    return ContentService
-      .createTextOutput(JSON.stringify({ status: "ok", updatedUsers: items.length }))
+      var seqRow2 = existingVals.length > 1 ? extractGlobalSeq(existingVals[1][regColIdx]) : null;
+      var seqRow3 = existingVals.length > 2 ? extractGlobalSeq(existingVals[2][regColIdx]) : null;
+      var insertAtTop = seqRow2 !== null && seqRow3 !== null && seqRow2 > seqRow3;
+
+      var rows = Array.isArray(body.rows) ? body.rows : [body];
+      var inserted = 0;
+      var skippedDuplicates = 0;
+
+      rows.forEach(function(item) {
+        var regKey = String(item.registrationNumber || '').trim().toUpperCase();
+        if (regKey && existingRegs[regKey]) {
+          skippedDuplicates++;
+          return;
+        }
+        var rowSeq = existingVals.length + inserted;
+        var newRow = buildCertifyMualafRow(headers, item, rowSeq);
+        if (insertAtTop) {
+          dataSh.insertRowBefore(2);
+          dataSh.getRange(2, 1, 1, newRow.length).setValues([newRow]);
+        } else {
+          dataSh.appendRow(newRow);
+        }
+        if (regKey) existingRegs[regKey] = true;
+        inserted++;
+      });
+
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        inserted: inserted,
+        skippedDuplicates: skippedDuplicates,
+        actualSheetName: dataSh.getName()
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // ---- 4. Action tambahan khusus MQC Certify (Akun Regional & Email Drive di sheet "User") ----
+    if (action === 'upsert_users' || action === 'upsert_user') {
+      var userSh = ss.getSheetByName(CERTIFY_USER_SHEET);
+      if (!userSh) {
+        userSh = ss.insertSheet(CERTIFY_USER_SHEET);
+        userSh.appendRow(['Kode_Regional', 'Wilayah', 'Role', 'Nama_PIC', 'Password', 'Status', 'Email_Google']);
+        userSh.setFrozenRows(1);
+      } else if (userSh.getLastRow() === 0) {
+        userSh.appendRow(['Kode_Regional', 'Wilayah', 'Role', 'Nama_PIC', 'Password', 'Status', 'Email_Google']);
+        userSh.setFrozenRows(1);
+      } else if (userSh.getLastColumn() < 7) {
+        userSh.getRange(1, 7).setValue('Email_Google');
+      }
+
+      var items = Array.isArray(body.users) ? body.users : (body.user ? [body.user] : []);
+      var existing = userSh.getDataRange().getDisplayValues();
+      items.forEach(function(u) {
+        var code = String(u.regionalCode || '').toUpperCase().trim();
+        if (!code) return;
+        var rowVals = [
+          code,
+          u.wilayah || code,
+          u.role || 'regional',
+          u.pic || '-',
+          u.password || code,
+          u.active === false ? 'Nonaktif' : 'Aktif',
+          u.googleEmail || ''
+        ];
+        var foundRow = -1;
+        for (var i = 1; i < existing.length; i++) {
+          if (String(existing[i][0] || '').toUpperCase().trim() === code) {
+            foundRow = i + 1;
+            break;
+          }
+        }
+        if (foundRow > 0) {
+          userSh.getRange(foundRow, 1, 1, 7).setValues([rowVals]);
+        } else {
+          userSh.appendRow(rowVals);
+          existing.push(rowVals);
+        }
+      });
+
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        updatedUsers: items.length
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    return ContentService.createTextOutput(JSON.stringify({ status: 'error', message: 'Unknown action: ' + action }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService.createTextOutput(JSON.stringify({ status: 'error', message: err.toString() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
-
-  var dataSh = findOrCreateSheet(ss, DATA_SHEET, [
-    "No. Registrasi", "Tanggal Terbit", "Tanggal Ikrar", "Kode Regional",
-    "Wilayah Regional", "Lokasi Ikrar", "Nama Lahir", "Jenis Kelamin",
-    "Kewarganegaraan", "Tempat Lahir", "Tanggal Lahir", "Alamat",
-    "Agama Sebelumnya", "NIK / SIM / Passport", "Pengurus", "Saksi",
-    "Kolom KUA", "Link Google Drive", "Waktu Input"
-  ], true);
-  var rows = Array.isArray(body.rows) ? body.rows : [body];
-
-  rows.forEach(function(item) {
-    dataSh.appendRow([
-      item.registrationNumber || "",
-      item.issueDate || "",
-      item.ikrarDate || "",
-      item.regionalCode || "",
-      item.regionalName || "",
-      item.ikrarLocation || "",
-      item.birthName || "",
-      item.gender || "",
-      item.nationalityLabel || "",
-      item.birthPlace || "",
-      item.birthDateText || "",
-      item.address || "",
-      item.formerReligion || "",
-      item.idNumber || "",
-      item.pengurusName || "",
-      item.saksiName || "",
-      item.showKuaColumn ? "Ya" : "Tidak",
-      item.driveFolderUrl || "",
-      item.createdAt || new Date().toISOString()
-    ]);
-  });
-
-  return ContentService
-    .createTextOutput(JSON.stringify({ status: "ok", inserted: rows.length }))
-    .setMimeType(ContentService.MimeType.JSON);
 }`;
 
 function normalizeSheetMatrix(input: unknown): string[][] {
@@ -288,8 +556,10 @@ export async function fetchAllFromAppsScript(webhookUrl: string): Promise<{
   title: string;
   records: CertificateRecord[];
   users: PortalUserAccount[];
+  driveItems: DriveArchiveItem[];
   matchedDriveCount: number;
   rawRowCount: number;
+  supportsDriveUpload: boolean;
 }> {
   const cleanUrl = webhookUrl.trim();
   if (!cleanUrl || !/^https:\/\/script\.google\.com\//i.test(cleanUrl)) {
@@ -320,11 +590,17 @@ export async function fetchAllFromAppsScript(webhookUrl: string): Promise<{
     spreadsheetTitle?: string;
     dataSheetName?: string;
     userSheetName?: string;
+    scriptVersion?: number;
+    supportsDriveUpload?: boolean;
     dataMualaf?: unknown;
+    mualaf?: unknown;
+    berita?: unknown;
+    campaign?: unknown;
     data?: unknown;
     rows?: unknown;
     records?: unknown;
     values?: unknown;
+    portalUsers?: unknown;
     users?: unknown;
     driveItems?: DriveArchiveItem[];
     error?: string;
@@ -342,9 +618,18 @@ export async function fetchAllFromAppsScript(webhookUrl: string): Promise<{
   }
 
   const rawDataMatrix = normalizeSheetMatrix(
-    json.dataMualaf ?? json.data ?? json.rows ?? json.records ?? json.values ?? []
+    json.dataMualaf ?? json.mualaf ?? json.data ?? json.rows ?? json.records ?? json.values ?? []
   );
-  const rawUserMatrix = normalizeSheetMatrix(json.users ?? []);
+  // Avoid mixing mualaf.net's Data_Users (CMS admin/penulis) with MQC Certify's regional portal User tab
+  const isMualafNetCombinedPayload =
+    json.berita !== undefined || json.campaign !== undefined || json.portalUsers !== undefined;
+  const rawUserMatrix = normalizeSheetMatrix(
+    json.portalUsers !== undefined
+      ? json.portalUsers
+      : isMualafNetCombinedPayload
+        ? []
+        : json.users ?? []
+  );
 
   let records = parseDataMualafValues(rawDataMatrix);
   let matchedDriveCount = 0;
@@ -371,34 +656,98 @@ export async function fetchAllFromAppsScript(webhookUrl: string): Promise<{
     title: json.spreadsheetTitle || 'Spreadsheet MQC',
     records,
     users: parseUserSheetValues(rawUserMatrix),
+    driveItems: Array.isArray(json.driveItems) ? json.driveItems : [],
     matchedDriveCount,
     rawRowCount: rawDataMatrix.length,
+    supportsDriveUpload: Boolean(
+      json.supportsDriveUpload || (typeof json.scriptVersion === 'number' && json.scriptVersion >= 3)
+    ),
   };
+}
+
+async function postToAppsScriptVerified<
+  T extends { status?: string; result?: string; error?: string; message?: string; msg?: string }
+>(webhookUrl: string, payload: Record<string, unknown>): Promise<T> {
+  const cleanUrl = webhookUrl.trim();
+  if (!cleanUrl || !/^https:\/\/script\.google\.com\/macros\/s\//i.test(cleanUrl)) {
+    throw new Error(
+      'URL harus berasal dari Google Apps Script Web App (https://script.google.com/macros/s/...).'
+    );
+  }
+  if (/\/dev(\?|$)/i.test(cleanUrl)) {
+    throw new Error(
+      'URL Apps Script masih berakhiran "/dev". Gunakan URL deployment produksi "/exec" dengan akses "Siapa saja (Anyone)".'
+    );
+  }
+
+  // Always route POST through server-side proxy so Google's 302 redirect & JSON confirmation
+  // are verified cleanly (unlike browser `mode: 'no-cors'` which hides HTTP 403/500 errors).
+  const proxyRes = await fetch('/api/sheets/apps-script', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      url: cleanUrl,
+      payload,
+    }),
+  });
+
+  let parsed: T & { error?: string; message?: string; msg?: string };
+  try {
+    parsed = (await proxyRes.json()) as T & { error?: string; message?: string; msg?: string };
+  } catch {
+    throw new Error(
+      `Gagal memverifikasi penyimpanan ke Google Sheets (HTTP ${proxyRes.status}). Data Anda tetap aman di penyimpanan lokal.`
+    );
+  }
+
+  const normalizedStatus = String(parsed.status || parsed.result || '')
+    .trim()
+    .toLowerCase();
+  const isSuccessStatus =
+    !normalizedStatus ||
+    normalizedStatus === 'ok' ||
+    normalizedStatus === 'success' ||
+    normalizedStatus === 'saved';
+  const extractedError =
+    (typeof parsed.error === 'string' && parsed.error.trim()) ||
+    (!isSuccessStatus &&
+      ((typeof parsed.message === 'string' && parsed.message.trim()) ||
+        (typeof parsed.msg === 'string' && parsed.msg.trim()))) ||
+    '';
+
+  if (!proxyRes.ok || extractedError || !isSuccessStatus) {
+    throw new Error(
+      extractedError ||
+        `Apps Script gagal memproses permintaan (HTTP ${proxyRes.status}, status: "${
+          parsed.status || parsed.result || 'unknown'
+        }"). Data Anda tetap aman di penyimpanan lokal.`
+    );
+  }
+
+  return parsed;
 }
 
 export async function pushRowsToGoogleSheets(
   webhookUrl: string,
   certificates: CertificateRecord[],
   regionals: Regional[]
-): Promise<void> {
-  const cleanUrl = webhookUrl.trim();
-  if (!cleanUrl || !/^https:\/\/script\.google\.com\//i.test(cleanUrl)) {
-    throw new Error(
-      'URL harus berasal dari Google Apps Script Web App (https://script.google.com/...).'
-    );
-  }
-
+): Promise<{ inserted: number; skippedDuplicates: number; actualSheetName?: string }> {
   const regionalMap = new Map(regionals.map((r) => [r.code, r.name]));
 
   const rows = certificates.map((cert) => ({
     registrationNumber: cert.registrationNumber,
     issueDate: cert.issueDate,
     ikrarDate: cert.ikrarDate,
+    ikrarDateIndonesian: formatIndonesianDateUppercase(cert.ikrarDate || cert.issueDate),
     regionalCode: cert.regionalCode,
     regionalName: regionalMap.get(cert.regionalCode) ?? cert.regionalCode,
     ikrarLocation: cert.ikrarLocation,
     birthName: cert.birthName,
     gender: cert.gender || '-',
+    nationality: cert.nationality || 'WNI',
+    countryName: cert.countryName || (cert.nationality === 'WNA' ? '' : 'Indonesia'),
     nationalityLabel: formatNationalityLabel(cert),
     birthPlace: cert.birthPlace,
     birthDateText: cert.birthDateText,
@@ -412,35 +761,195 @@ export async function pushRowsToGoogleSheets(
     createdAt: cert.createdAt,
   }));
 
-  await fetch(cleanUrl, {
-    method: 'POST',
-    mode: 'no-cors',
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8',
-    },
-    body: JSON.stringify({ action: 'append_mualaf', rows }),
-  });
+  const res = await postToAppsScriptVerified<{
+    status?: string;
+    inserted?: number;
+    skippedDuplicates?: number;
+    actualSheetName?: string;
+    error?: string;
+  }>(webhookUrl, { action: 'append_mualaf', rows });
+
+  return {
+    inserted: typeof res.inserted === 'number' ? res.inserted : rows.length,
+    skippedDuplicates: typeof res.skippedDuplicates === 'number' ? res.skippedDuplicates : 0,
+    actualSheetName: res.actualSheetName,
+  };
 }
 
 export async function pushUsersToAppsScript(
   webhookUrl: string,
   users: PortalUserAccount[]
-): Promise<void> {
-  const cleanUrl = webhookUrl.trim();
-  if (!cleanUrl || !/^https:\/\/script\.google\.com\//i.test(cleanUrl)) {
+): Promise<{ updatedUsers: number }> {
+  const res = await postToAppsScriptVerified<{
+    status?: string;
+    updatedUsers?: number;
+    error?: string;
+  }>(webhookUrl, { action: 'upsert_users', users });
+
+  return {
+    updatedUsers: typeof res.updatedUsers === 'number' ? res.updatedUsers : users.length,
+  };
+}
+
+async function compressImageForAppsScript(
+  blob: Blob,
+  maxBytes = 2_300_000
+): Promise<{ blob: Blob; mimeType: string }> {
+  const mime = blob.type || 'application/octet-stream';
+  if (!mime.startsWith('image/') || blob.size <= maxBytes) {
+    return { blob, mimeType: mime };
+  }
+
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxDim = 2000;
+        let { width, height } = img;
+        if (width > maxDim || height > maxDim) {
+          const scale = Math.min(maxDim / width, maxDim / height);
+          width = Math.max(1, Math.round(width * scale));
+          height = Math.max(1, Math.round(height * scale));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          resolve({ blob, mimeType: mime });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        canvas.toBlob(
+          (compressed) => {
+            URL.revokeObjectURL(objectUrl);
+            if (compressed && compressed.size < blob.size) {
+              resolve({ blob: compressed, mimeType: 'image/jpeg' });
+            } else {
+              resolve({ blob, mimeType: mime });
+            }
+          },
+          'image/jpeg',
+          0.84
+        );
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        resolve({ blob, mimeType: mime });
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve({ blob, mimeType: mime });
+    };
+    img.src = objectUrl;
+  });
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      if (commaIdx === -1) {
+        reject(new Error('Gagal membaca berkas untuk dikirim ke Google Drive.'));
+        return;
+      }
+      resolve(result.slice(commaIdx + 1));
+    };
+    reader.onerror = () => {
+      reject(new Error('Gagal membaca berkas lampiran.'));
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function findOrCreateDriveFolderViaAppsScript(
+  webhookUrl: string,
+  folderName: string,
+  parentFolderId = MQC_DRIVE_PARENT_FOLDER_ID
+): Promise<{ id: string; name: string; webViewLink: string }> {
+  const res = await postToAppsScriptVerified<{
+    status?: string;
+    folderId?: string;
+    folderName?: string;
+    folderUrl?: string;
+    error?: string;
+  }>(webhookUrl, {
+    action: 'upload_drive_files',
+    parentFolderId,
+    folderName,
+    files: [],
+  });
+
+  if (!res.folderId) {
+    throw new AppsScriptDriveOutdatedError();
+  }
+
+  return {
+    id: res.folderId,
+    name: res.folderName || folderName,
+    webViewLink: res.folderUrl || `https://drive.google.com/drive/folders/${res.folderId}`,
+  };
+}
+
+export async function uploadSingleFileViaAppsScript(params: {
+  webhookUrl: string;
+  folderId: string;
+  folderName: string;
+  blob: Blob;
+  fileName: string;
+  label: string;
+  parentFolderId?: string;
+}): Promise<DriveUploadedFileMeta> {
+  const prepared = await compressImageForAppsScript(params.blob);
+  // Keep each single-file base64 payload comfortably under Vercel's 4.5MB body limit
+  if (prepared.blob.size > 3_200_000) {
     throw new Error(
-      'URL harus berasal dari Google Apps Script Web App (https://script.google.com/...).'
+      `Ukuran file "${params.fileName}" terlalu besar (${(prepared.blob.size / (1024 * 1024)).toFixed(1)} MB) untuk mode Apps Script (maks 3 MB/file). Kompres file terlebih dahulu atau gunakan login Google Drive langsung.`
     );
   }
 
-  await fetch(cleanUrl, {
-    method: 'POST',
-    mode: 'no-cors',
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8',
-    },
-    body: JSON.stringify({ action: 'upsert_users', users }),
+  const base64 = await blobToBase64(prepared.blob);
+  const res = await postToAppsScriptVerified<{
+    status?: string;
+    uploadedFiles?: Array<{
+      id: string;
+      label: string;
+      name: string;
+      webViewLink: string;
+    }>;
+    error?: string;
+  }>(params.webhookUrl, {
+    action: 'upload_drive_files',
+    parentFolderId: params.parentFolderId || MQC_DRIVE_PARENT_FOLDER_ID,
+    folderId: params.folderId,
+    folderName: params.folderName,
+    files: [
+      {
+        label: params.label,
+        name: params.fileName,
+        mimeType: prepared.mimeType,
+        base64,
+      },
+    ],
   });
+
+  const first = res.uploadedFiles?.[0];
+  if (!first) {
+    throw new AppsScriptDriveOutdatedError(
+      `Berkas "${params.fileName}" belum terkonfirmasi masuk ke Google Drive. Perbarui kode Apps Script ke versi v3 terbaru lalu pilih Kelola Deployment → Versi Baru.`
+    );
+  }
+
+  return {
+    id: first.id,
+    label: first.label || params.label,
+    name: first.name || params.fileName,
+    webViewLink: first.webViewLink,
+  };
 }
 
 export function mergeSyncedSheetData(
@@ -503,20 +1012,57 @@ export function mergeSyncedSheetData(
     });
   }
 
-  for (const localCert of prev.certificates) {
+  // 2. Preserve all unsynced local records (both from prev state AND from the persistent local backup vault)
+  // and ONLY remove them from the vault when they are confirmed present in the pulled live Spreadsheet!
+  const confirmedSyncedInSheet: CertificateRecord[] = [];
+  const vaultRecords = loadUnsyncedVaultRecords();
+
+  const localCandidates: CertificateRecord[] = [...prev.certificates];
+  for (const v of vaultRecords) {
+    const vReg = (v.registrationNumber || v.id).trim().toUpperCase();
+    const vNameKey = `${(v.birthName || '').trim().toUpperCase()}|${(v.idNumber || '').trim().toUpperCase()}`;
+    const alreadyInSheet =
+      seenKeys.has(vReg) || (Boolean(v.birthName.trim()) && seenNameKeys.has(vNameKey));
+    if (alreadyInSheet) {
+      confirmedSyncedInSheet.push(v);
+      continue;
+    }
+    const alreadyInPrev = localCandidates.some(
+      (c) =>
+        c.id === v.id ||
+        (vReg && (c.registrationNumber || '').trim().toUpperCase() === vReg)
+    );
+    if (!alreadyInPrev) {
+      localCandidates.unshift(v);
+    }
+  }
+
+  if (confirmedSyncedInSheet.length > 0) {
+    removeRecordsFromUnsyncedVault(confirmedSyncedInSheet);
+  }
+
+  const preservedLocalOnly: CertificateRecord[] = [];
+  for (const localCert of localCandidates) {
     // When a fresh authoritative pull from Google Sheets succeeded, drop stale previous 'sheet' rows
     // so corrected column parsing or deleted spreadsheet rows take effect cleanly.
+    // NEVER drop 'local' (unsynced) records unless confirmed present in the live sheet!
     if (hasFreshSheetData && localCert.source === 'sheet') {
       continue;
     }
     const key = (localCert.registrationNumber || localCert.id).trim().toUpperCase();
     const nameKey = `${(localCert.birthName || '').trim().toUpperCase()}|${(localCert.idNumber || '').trim().toUpperCase()}`;
     if (!seenKeys.has(key) && !(localCert.birthName.trim() && seenNameKeys.has(nameKey))) {
-      mergedCertificates.push({
+      preservedLocalOnly.push({
         ...localCert,
+        source: 'local',
         id: makeUniqueId(localCert.id),
       });
     }
+  }
+
+  // Place unsynced local records at the very top so admins see them immediately
+  if (preservedLocalOnly.length > 0) {
+    mergedCertificates.unshift(...preservedLocalOnly);
   }
 
   // 2. Compute highest counters from live Data_Mualaf records
@@ -562,6 +1108,10 @@ export function mergeSyncedSheetData(
       pic: sheetUser?.pic && sheetUser.pic !== '-' ? sheetUser.pic : reg.pic,
       accessCode: sheetUser?.password ? sheetUser.password : reg.accessCode,
       isActive: sheetUser ? sheetUser.active : reg.isActive ?? true,
+      googleEmail:
+        sheetUser?.googleEmail && sheetUser.googleEmail.trim()
+          ? sheetUser.googleEmail.trim()
+          : reg.googleEmail,
     };
   });
 
@@ -577,6 +1127,7 @@ export function mergeSyncedSheetData(
         wa: '-',
         accessCode: sheetUser.password,
         isActive: sheetUser.active,
+        googleEmail: sheetUser.googleEmail || undefined,
       });
     }
   }

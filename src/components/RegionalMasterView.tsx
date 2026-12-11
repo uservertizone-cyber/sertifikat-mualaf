@@ -1,16 +1,26 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Check,
+  Copy,
   Edit3,
+  ExternalLink,
+  FolderOpen,
   KeyRound,
+  Mail,
   MessageCircle,
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Table2,
   X,
 } from 'lucide-react';
 import { INITIAL_GLOBAL_COUNTER } from '../data/seedRegionals';
+import {
+  GCP_OAUTH_AUDIENCE_URL,
+  MQC_DRIVE_PARENT_FOLDER_URL,
+  parseAllowedGoogleEmails,
+} from '../services/googleDrive';
 import type { Regional } from '../types/mqc';
 import { formatWhatsAppUrl } from '../utils/certificateUtils';
 
@@ -66,10 +76,45 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
     pic: '',
     wa: '',
     accessCode: '',
+    googleEmail: '',
     isActive: true,
   });
 
   const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [copiedAllEmails, setCopiedAllEmails] = useState(false);
+
+  const regionalGoogleEmailSummary = useMemo(() => {
+    const unique = new Set<string>();
+    let regionalsWithEmail = 0;
+    for (const reg of regionals) {
+      const parsed = parseAllowedGoogleEmails(reg.googleEmail);
+      if (parsed.length > 0) {
+        regionalsWithEmail += 1;
+        parsed.forEach((em) => unique.add(em));
+      }
+    }
+    return {
+      emails: Array.from(unique),
+      regionalsWithEmail,
+    };
+  }, [regionals]);
+
+  const handleCopyAllRegionalEmails = async () => {
+    if (regionalGoogleEmailSummary.emails.length === 0) return;
+    const text = regionalGoogleEmailSummary.emails.join(', ');
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    setCopiedAllEmails(true);
+    window.setTimeout(() => setCopiedAllEmails(false), 2500);
+  };
 
   const handleSaveGlobalCounter = () => {
     const parsed = Math.max(0, Math.floor(Number(globalInput) || 0));
@@ -89,6 +134,7 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
     setEditRegionalDraft({
       ...reg,
       accessCode: reg.accessCode || reg.code,
+      googleEmail: reg.googleEmail || '',
       isActive: reg.isActive !== false,
     });
   };
@@ -99,6 +145,7 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
       ...editRegionalDraft,
       lastCounter: Math.max(0, Math.floor(Number(editRegionalDraft.lastCounter) || 0)),
       accessCode: (editRegionalDraft.accessCode || editRegionalDraft.code).trim(),
+      googleEmail: (editRegionalDraft.googleEmail || '').trim(),
       isActive: editRegionalDraft.isActive !== false,
     });
     setEditingRegionalCode(null);
@@ -126,6 +173,7 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
       pic: newRegional.pic.trim() || '-',
       wa: newRegional.wa.trim() || '-',
       accessCode: (newRegional.accessCode || cleanCode).trim(),
+      googleEmail: (newRegional.googleEmail || '').trim(),
       isActive: true,
     });
     setShowAddModal(false);
@@ -137,6 +185,7 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
       pic: '',
       wa: '',
       accessCode: '',
+      googleEmail: '',
       isActive: true,
     });
   };
@@ -327,6 +376,70 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
         </div>
       </div>
 
+      {/* Per-Regional Google Account Upload Access Panel */}
+      <div className="bg-white border border-mqc-200/90 rounded-2xl p-4 sm:p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-mqc-50 border border-mqc-200 text-mqc-700 flex items-center justify-center shrink-0 mt-0.5">
+              <ShieldCheck className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-slate-900">
+                Akses Akun Google Upload Drive (Per Regional)
+              </h3>
+              <p className="text-xs text-slate-600 leading-relaxed mt-0.5">
+                Daftarkan alamat Gmail tiap regional pada tabel di bawah (kolom{' '}
+                <strong className="text-slate-800">Email Google Drive</strong>, bisa pisah koma jika
+                lebih dari 1 akun). Saat regional klik login Google, sistem otomatis mengarahkan ke
+                email resminya dan memverifikasi hak akses unggah berkas KTP/KK/PDF.
+              </p>
+              <div className="mt-1.5 text-[11px] font-medium text-mqc-800">
+                Terdaftar:{' '}
+                <strong>
+                  {regionalGoogleEmailSummary.regionalsWithEmail} dari {regionals.length} regional
+                </strong>{' '}
+                ({regionalGoogleEmailSummary.emails.length} alamat email Google unik)
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={regionalGoogleEmailSummary.emails.length === 0}
+              onClick={() => void handleCopyAllRegionalEmails()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold text-mqc-900 bg-mqc-50 border border-mqc-200 hover:bg-mqc-100 rounded-xl transition-colors disabled:opacity-45"
+            >
+              {copiedAllEmails ? (
+                <Check className="w-3.5 h-3.5 text-mqc-700" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              {copiedAllEmails ? 'Email Tersalin' : 'Salin Semua Email Regional'}
+            </button>
+            <a
+              href={GCP_OAUTH_AUDIENCE_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-xl transition-colors"
+            >
+              OAuth Audience (Publish / Test Users)
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+            <a
+              href={MQC_DRIVE_PARENT_FOLDER_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              Bagikan Folder Drive (Editor)
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          </div>
+        </div>
+      </div>
+
       {/* Mobile Cards View (< md) */}
       <div className="md:hidden space-y-3">
         {regionals.map((reg) => {
@@ -426,6 +539,15 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
                       className="w-full px-3 py-2 min-h-[42px] text-base font-mono bg-white border border-slate-300 rounded-xl"
                     />
                   </div>
+                  <input
+                    type="text"
+                    value={editRegionalDraft.googleEmail || ''}
+                    onChange={(e) =>
+                      setEditRegionalDraft({ ...editRegionalDraft, googleEmail: e.target.value })
+                    }
+                    placeholder="Email Google Upload Drive (mis: regional@gmail.com)"
+                    className="w-full px-3 py-2 min-h-[42px] text-base bg-white border border-slate-300 rounded-xl"
+                  />
                   <div className="flex gap-2 pt-1">
                     <button
                       type="button"
@@ -450,7 +572,7 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
               ) : (
                 <>
                   <div className="flex items-start justify-between gap-2">
-                    <div>
+                    <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-mono text-xs font-bold text-mqc-800">{reg.code}</span>
                         <span className="text-[11px] font-mono text-slate-600">
@@ -463,6 +585,14 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
                       <div className="text-sm font-bold text-slate-900 mt-0.5">{reg.name}</div>
                       <div className="text-xs text-slate-500 mt-0.5">
                         PIC: {reg.pic} · WA: <span className="font-mono">{reg.wa}</span>
+                      </div>
+                      <div className="text-[11px] text-mqc-800 mt-1 flex items-center gap-1 break-all">
+                        <Mail className="w-3 h-3 shrink-0" />
+                        <span>
+                          {reg.googleEmail?.trim()
+                            ? reg.googleEmail
+                            : 'Belum ada email Google Drive'}
+                        </span>
                       </div>
                     </div>
                     <div className="text-right shrink-0">
@@ -522,6 +652,7 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
                 <th className="py-3 px-4">Wilayah / Default Lokasi Ikrar</th>
                 <th className="py-3 px-4 text-right whitespace-nowrap">Last Counter</th>
                 <th className="py-3 px-4 whitespace-nowrap">Password ({userSheetName})</th>
+                <th className="py-3 px-4 whitespace-nowrap">Email Google (Drive)</th>
                 <th className="py-3 px-4 whitespace-nowrap">Status</th>
                 <th className="py-3 px-4 whitespace-nowrap">Koordinator (PIC)</th>
                 <th className="py-3 px-4 whitespace-nowrap">WhatsApp PIC</th>
@@ -612,6 +743,29 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
                         <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded font-semibold">
                           {reg.accessCode || reg.code}
                         </span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-xs">
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          value={editRegionalDraft.googleEmail || ''}
+                          onChange={(e) =>
+                            setEditRegionalDraft({
+                              ...editRegionalDraft,
+                              googleEmail: e.target.value,
+                            })
+                          }
+                          placeholder="regional@gmail.com"
+                          className="w-48 px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                        />
+                      ) : reg.googleEmail?.trim() ? (
+                        <span className="inline-flex items-center gap-1 text-mqc-900 font-medium break-all max-w-[210px]">
+                          <Mail className="w-3 h-3 text-mqc-600 shrink-0" />
+                          <span>{reg.googleEmail}</span>
+                        </span>
+                      ) : (
+                        <span className="text-slate-400 italic">Belum diatur</span>
                       )}
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap text-xs">
@@ -854,6 +1008,19 @@ export const RegionalMasterView: React.FC<RegionalMasterViewProps> = ({
                   className="w-full px-3 py-2.5 min-h-[44px] text-base sm:text-sm font-mono border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-mqc-600/20 focus:border-mqc-600"
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Email Google Akses Upload Drive (Opsional)
+              </label>
+              <input
+                type="text"
+                value={newRegional.googleEmail || ''}
+                onChange={(e) => setNewRegional({ ...newRegional, googleEmail: e.target.value })}
+                placeholder="contoh: regional.jambi@gmail.com (pisah koma jika lebih dari 1)"
+                className="w-full px-3 py-2.5 min-h-[44px] text-base sm:text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-mqc-600/20 focus:border-mqc-600"
+              />
             </div>
 
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">

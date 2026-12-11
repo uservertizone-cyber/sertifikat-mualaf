@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   Building2,
+  Check,
   CheckCircle2,
   CloudUpload,
+  Copy,
   Database,
   Download,
   ExternalLink,
@@ -38,12 +41,16 @@ import {
   buildDriveFolderName,
   discoverMqcSpreadsheetsInDrive,
   findOrCreateMualafDriveFolder,
+  GCP_OAUTH_AUDIENCE_URL,
   getDriveAuthState,
   getInMemoryDriveToken,
+  isEmailAuthorizedForRegional,
   listMqcDriveArchiveItems,
   matchCertificatesWithDriveItems,
   MQC_DRIVE_PARENT_FOLDER_ID,
   MQC_DRIVE_PARENT_FOLDER_URL,
+  OAuthAccessBlockedError,
+  parseAllowedGoogleEmails,
   signInWithGoogleDrive,
   signOutGoogleDrive,
   subscribeDriveAuth,
@@ -73,9 +80,11 @@ import {
   loadPortalSession,
   loadSheetsConfig,
   parseImportedDatabaseJson,
+  removeRecordsFromUnsyncedVault,
   saveDatabase,
   saveDraftForm,
   savePortalSession,
+  saveRecordToUnsyncedVault,
   saveSheetsConfig,
   wasLoadedFromAutoLockLink,
 } from './storage/mqcStorage';
@@ -88,17 +97,25 @@ import type {
   PortalUserAccount,
   Regional,
 } from './types/mqc';
-import { buildRegistrationNumber, createInitialFormData } from './utils/certificateUtils';
+import {
+  buildDatabaseMqc2026Tsv,
+  buildRegistrationNumber,
+  createInitialFormData,
+} from './utils/certificateUtils';
 import {
   buildPdfFilename,
   downloadCertificatePdf,
   generateCertificatePdfBlob,
 } from './utils/pdfGenerator';
 import {
+  APPS_SCRIPT_TEMPLATE,
+  AppsScriptDriveOutdatedError,
   fetchAllFromAppsScript,
+  findOrCreateDriveFolderViaAppsScript,
   mergeSyncedSheetData,
   pushRowsToGoogleSheets,
   pushUsersToAppsScript,
+  uploadSingleFileViaAppsScript,
   type SheetsSyncConfig,
 } from './utils/sheetsSync';
 import type { AdminWaNotificationPayload } from './utils/whatsappNotification';
@@ -179,6 +196,8 @@ export default function App() {
   const [isWritingSheets, setIsWritingSheets] = useState(false);
   const [pendingWaNotif, setPendingWaNotif] = useState<AdminWaNotificationPayload | null>(null);
   const [unauthorizedDomainHost, setUnauthorizedDomainHost] = useState<string | null>(null);
+  const [oauthAccessBlocked, setOauthAccessBlocked] = useState(false);
+  const [copiedPendingRows, setCopiedPendingRows] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [formData, setFormData] = useState<CertificateFormData>(() => {
@@ -218,6 +237,11 @@ export default function App() {
   const [pendingDriveConfirm, setPendingDriveConfirm] = useState<PendingDriveConfirm | null>(null);
   const [isUploadingDrive, setIsUploadingDrive] = useState(false);
   const [driveUploadProgress, setDriveUploadProgress] = useState<string | null>(null);
+  const [driveUploadError, setDriveUploadError] = useState<{
+    message: string;
+    needsScriptUpdate: boolean;
+  } | null>(null);
+  const [copiedDriveScript, setCopiedDriveScript] = useState(false);
 
   const pdfExportRef = useRef<HTMLDivElement | null>(null);
   const driveBlobResolverRef = useRef<((blob: Blob | null) => void) | null>(null);
@@ -338,10 +362,34 @@ export default function App() {
     portalSession?.role === 'regional' ? portalSession.regionalCode : null;
 
   const sheetsConnected = useMemo(() => isSheetsConfigReady(sheetsConfig), [sheetsConfig]);
+  const appsScriptDriveReady = useMemo(
+    () => Boolean(sheetsConfig.webhookUrl.trim()),
+    [sheetsConfig.webhookUrl]
+  );
+
+  const activeFormRegional = useMemo(() => {
+    const code = lockedRegionalCode ?? formData.regionalCode;
+    return db.regionals.find((r) => r.code === code) ?? db.regionals[0];
+  }, [db.regionals, lockedRegionalCode, formData.regionalCode]);
+
+  const activeRegionalLoginHint = useMemo(
+    () => parseAllowedGoogleEmails(activeFormRegional?.googleEmail)[0],
+    [activeFormRegional]
+  );
+
+  const isDriveEmailAllowedForActiveRegional = useMemo(
+    () =>
+      isPusat ||
+      isEmailAuthorizedForRegional(driveAuthState.user?.email, activeFormRegional?.googleEmail),
+    [isPusat, driveAuthState.user?.email, activeFormRegional]
+  );
 
   const roleScopedCertificatesCount = useMemo(() => {
     if (!lockedRegionalCode) return db.certificates.length;
-    return db.certificates.filter((c) => c.regionalCode === lockedRegionalCode).length;
+    const normLocked = lockedRegionalCode.trim().toUpperCase();
+    return db.certificates.filter(
+      (c) => (c.regionalCode || '').trim().toUpperCase() === normLocked
+    ).length;
   }, [db.certificates, lockedRegionalCode]);
 
   const currentEffectiveRegNumber = useMemo(() => {
@@ -380,6 +428,7 @@ export default function App() {
         pic: 'Admin Pusat MQC',
         password: pusatPass || DEFAULT_PUSAT_ACCESS_CODE,
         active: true,
+        googleEmail: '',
       },
       ...regionalsList.map((r) => ({
         regionalCode: r.code.toUpperCase(),
@@ -388,34 +437,50 @@ export default function App() {
         pic: r.pic || '-',
         password: r.accessCode || r.code,
         active: r.isActive !== false,
+        googleEmail: r.googleEmail || '',
       })),
     ],
     []
   );
 
-  const handleSignInDrive = useCallback(async () => {
-    setIsSigningInDrive(true);
-    try {
-      const { user } = await signInWithGoogleDrive();
-      setUnauthorizedDomainHost(null);
-      setDriveAuthState(getDriveAuthState());
-      showToast('success', `Akun Google terhubung (${user.email ?? 'Drive & Sheets'}).`);
-    } catch (err) {
-      if (err instanceof UnauthorizedDomainError) {
-        setUnauthorizedDomainHost(err.hostname);
-        setShowSheetsModal(true);
-        showToast(
-          'error',
-          `Domain "${err.hostname}" belum terdaftar di Firebase Authorized Domains. Lihat panduan cepat di jendela Pengaturan Sheets.`
-        );
-      } else {
-        const msg = err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.';
-        showToast('error', msg);
+  const handleSignInDrive = useCallback(
+    async (loginHint?: string) => {
+      setIsSigningInDrive(true);
+      try {
+        const effectiveHint =
+          typeof loginHint === 'string' && loginHint.trim() ? loginHint.trim() : undefined;
+        const { user } = await signInWithGoogleDrive(effectiveHint);
+        setUnauthorizedDomainHost(null);
+        setOauthAccessBlocked(false);
+        setDriveAuthState(getDriveAuthState());
+        showToast('success', `Akun Google terhubung (${user.email ?? 'Drive & Sheets'}).`);
+      } catch (err) {
+        if (err instanceof UnauthorizedDomainError) {
+          setUnauthorizedDomainHost(err.hostname);
+          setShowSheetsModal(true);
+          showToast(
+            'error',
+            `Domain "${err.hostname}" belum terdaftar di Firebase Authorized Domains. Lihat panduan cepat di jendela Pengaturan Sheets.`
+          );
+        } else if (err instanceof OAuthAccessBlockedError) {
+          setOauthAccessBlocked(true);
+          if (!pendingSheetsWrite && !pendingDriveConfirm && activeTab !== 'generator') {
+            setShowSheetsModal(true);
+          }
+          showToast('error', err.message);
+        } else {
+          const msg = err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.';
+          if (msg.includes('Error 403') || msg.toLowerCase().includes('access_denied')) {
+            setOauthAccessBlocked(true);
+          }
+          showToast('error', msg);
+        }
+      } finally {
+        setIsSigningInDrive(false);
       }
-    } finally {
-      setIsSigningInDrive(false);
-    }
-  }, [showToast]);
+    },
+    [showToast, pendingSheetsWrite, pendingDriveConfirm, activeTab]
+  );
 
   const handleSignOutDrive = useCallback(async () => {
     try {
@@ -461,6 +526,7 @@ export default function App() {
                 spreadsheetTitle: pulled.title || cfg.spreadsheetTitle,
                 dataSheetName: pulled.dataSheetName || cfg.dataSheetName,
                 userSheetName: pulled.userSheetName || cfg.userSheetName,
+                appsScriptSupportsDrive: pulled.supportsDriveUpload,
                 lastSyncedAt: new Date().toISOString(),
               };
               setSheetsConfig(updatedCfg);
@@ -667,36 +733,61 @@ export default function App() {
   const handleAutoMatchDriveLinks = useCallback(async () => {
     setIsMatchingDriveLinks(true);
     try {
-      let token = getInMemoryDriveToken();
-      if (!token) {
-        try {
-          const authRes = await signInWithGoogleDrive();
-          setUnauthorizedDomainHost(null);
-          setDriveAuthState(getDriveAuthState());
-          token = authRes.accessToken;
-        } catch (authErr) {
-          if (authErr instanceof UnauthorizedDomainError) {
-            setUnauthorizedDomainHost(authErr.hostname);
-            setShowSheetsModal(true);
-          }
-          throw authErr;
-        }
+      const normLocked = lockedRegionalCode ? lockedRegionalCode.trim().toUpperCase() : null;
+      const scopedCertificates = normLocked
+        ? db.certificates.filter(
+            (c) => (c.regionalCode || '').trim().toUpperCase() === normLocked
+          )
+        : db.certificates;
+
+      if (scopedCertificates.length === 0) {
+        showToast('error', 'Belum ada data mualaf untuk dicocokkan dengan berkas Google Drive.');
+        return;
       }
 
-      const items = await listMqcDriveArchiveItems(token, MQC_DRIVE_PARENT_FOLDER_ID);
+      const webhookUrl = sheetsConfig.webhookUrl.trim();
+      let items: Awaited<ReturnType<typeof listMqcDriveArchiveItems>> = [];
+
+      if (webhookUrl) {
+        const pulled = await fetchAllFromAppsScript(webhookUrl);
+        items = pulled.driveItems ?? [];
+      } else {
+        let token = getInMemoryDriveToken();
+        if (!token) {
+          try {
+            const authRes = await signInWithGoogleDrive(activeRegionalLoginHint);
+            setUnauthorizedDomainHost(null);
+            setDriveAuthState(getDriveAuthState());
+            token = authRes.accessToken;
+          } catch (authErr) {
+            if (authErr instanceof UnauthorizedDomainError) {
+              setUnauthorizedDomainHost(authErr.hostname);
+              setShowSheetsModal(true);
+            }
+            throw authErr;
+          }
+        }
+        items = await listMqcDriveArchiveItems(token, MQC_DRIVE_PARENT_FOLDER_ID);
+      }
+
       if (items.length === 0) {
         showToast(
           'error',
-          'Tidak ditemukan folder atau file di folder Google Drive MQC. Pastikan akun Google Anda memiliki akses ke folder arsip.'
+          normLocked
+            ? `Belum ditemukan folder berkas Google Drive untuk data Regional ${normLocked}.`
+            : 'Tidak ditemukan folder atau file di folder Google Drive MQC. Pastikan Apps Script atau akun Google memiliki akses ke folder arsip.'
         );
         return;
       }
 
-      const matchedMap = matchCertificatesWithDriveItems(db.certificates, items);
+      const matchedMap = matchCertificatesWithDriveItems(scopedCertificates, items);
       let newlyLinked = 0;
       setDb((prev) => ({
         ...prev,
         certificates: prev.certificates.map((cert) => {
+          if (normLocked && (cert.regionalCode || '').trim().toUpperCase() !== normLocked) {
+            return cert;
+          }
           const hit = matchedMap.get(cert.id);
           if (!hit) return cert;
           if (cert.driveFolderUrl === hit.webViewLink) return cert;
@@ -712,17 +803,23 @@ export default function App() {
       if (newlyLinked > 0) {
         showToast(
           'success',
-          `Berhasil mencocokkan ${newlyLinked} link Google Drive berdasarkan Nama & No. Sertifikat (dari ${items.length} berkas Drive).`
+          normLocked
+            ? `Berhasil menautkan ${newlyLinked} berkas Google Drive untuk Regional ${normLocked}.`
+            : `Berhasil mencocokkan ${newlyLinked} link Google Drive berdasarkan Nama & No. Sertifikat (dari ${items.length} berkas Drive).`
         );
       } else if (matchedMap.size > 0) {
         showToast(
           'success',
-          `Semua ${matchedMap.size} link Google Drive yang cocok sudah terpasang di Database Mualaf.`
+          normLocked
+            ? `Semua ${matchedMap.size} link berkas Google Drive Regional ${normLocked} sudah terpasang.`
+            : `Semua ${matchedMap.size} link Google Drive yang cocok sudah terpasang di Database Mualaf.`
         );
       } else {
         showToast(
           'error',
-          `Dipindai ${items.length} berkas di folder Drive MQC, namun belum ada nama/no. sertifikat yang cocok otomatis. Anda dapat menempel link manual di tombol "Link" pada tiap baris.`
+          normLocked
+            ? `Belum ada berkas Google Drive yang cocok dengan data Regional ${normLocked}.`
+            : `Dipindai ${items.length} berkas di folder Drive MQC, namun belum ada nama/no. sertifikat yang cocok otomatis. Anda dapat menempel link manual di tombol "Link" pada tiap baris.`
         );
       }
     } catch (err) {
@@ -731,7 +828,7 @@ export default function App() {
     } finally {
       setIsMatchingDriveLinks(false);
     }
-  }, [db.certificates, showToast]);
+  }, [db.certificates, lockedRegionalCode, sheetsConfig.webhookUrl, activeRegionalLoginHint, showToast]);
 
   const handleUpdateCertificateDriveUrl = useCallback(
     (certId: string, driveUrl: string) => {
@@ -939,23 +1036,31 @@ export default function App() {
           return;
         }
         if (pendingSheetsWrite.kind === 'append_mualaf') {
-          await pushRowsToGoogleSheets(cfg.webhookUrl, pendingSheetsWrite.records, db.regionals);
+          const res = await pushRowsToGoogleSheets(
+            cfg.webhookUrl,
+            pendingSheetsWrite.records,
+            db.regionals
+          );
           const writtenIds = new Set(pendingSheetsWrite.records.map((r) => r.id));
+          removeRecordsFromUnsyncedVault(pendingSheetsWrite.records);
           setDb((prev) => ({
             ...prev,
             certificates: prev.certificates.map((c) =>
               writtenIds.has(c.id) ? { ...c, source: 'sheet' } : c
             ),
           }));
+          const tabLabel = res.actualSheetName || cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+          const dupSuffix =
+            res.skippedDuplicates > 0 ? ` (${res.skippedDuplicates} sudah ada sebelumnya)` : '';
           showToast(
             'success',
-            `${pendingSheetsWrite.records.length} data berhasil masuk ke sheet ${cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME}.`
+            `${res.inserted} data terverifikasi masuk ke sheet ${tabLabel}${dupSuffix}.`
           );
         } else if (pendingSheetsWrite.kind === 'seed_users') {
           await pushUsersToAppsScript(cfg.webhookUrl, pendingSheetsWrite.users);
           showToast(
             'success',
-            `${pendingSheetsWrite.users.length} akun portal dikirim ke sheet ${cfg.userSheetName || DEFAULT_USER_SHEET_NAME}.`
+            `${pendingSheetsWrite.users.length} akun portal terverifikasi dikirim ke sheet ${cfg.userSheetName || DEFAULT_USER_SHEET_NAME}.`
           );
         } else {
           await pushUsersToAppsScript(cfg.webhookUrl, [pendingSheetsWrite.user]);
@@ -964,6 +1069,12 @@ export default function App() {
             `Password ${pendingSheetsWrite.user.regionalCode} diperbarui di sheet ${cfg.userSheetName || DEFAULT_USER_SHEET_NAME}.`
           );
         }
+        const updatedCfg: SheetsSyncConfig = {
+          ...cfg,
+          lastSyncedAt: new Date().toISOString(),
+        };
+        setSheetsConfig(updatedCfg);
+        saveSheetsConfig(updatedCfg);
         setPendingSheetsWrite(null);
         return;
       }
@@ -988,6 +1099,7 @@ export default function App() {
           regionals: db.regionals,
         });
         const writtenIds = new Set(pendingSheetsWrite.records.map((r) => r.id));
+        removeRecordsFromUnsyncedVault(pendingSheetsWrite.records);
         setDb((prev) => ({
           ...prev,
           certificates: prev.certificates.map((c) =>
@@ -1125,6 +1237,9 @@ export default function App() {
           ...prev,
           certificates: prev.certificates.map((c) => (c.id === existing.id ? updatedRecord : c)),
         }));
+        if (existing.source !== 'sheet') {
+          saveRecordToUnsyncedVault(updatedRecord);
+        }
         setEditingRegNumber(nextRegNumber);
 
         // If this edited record has not been written to Google Sheets yet, prompt to sync it
@@ -1171,6 +1286,9 @@ export default function App() {
         createdAt: nowIso,
         updatedAt: nowIso,
       };
+
+      // Immediately secure in persistent local unsynced vault so record can NEVER vanish before Sheets sync
+      saveRecordToUnsyncedVault(newRecord);
 
       setDb((prev) => ({
         ...prev,
@@ -1267,6 +1385,7 @@ export default function App() {
   // Opens explicit confirmation dialog before any mutating Google Drive API call
   const handleRequestDriveUpload = (currentAttachments: DriveDocumentAttachments) => {
     const folderName = buildDriveFolderName(currentEffectiveRegNumber, formData.birthName);
+    setDriveUploadError(null);
     setPendingDriveConfirm({
       folderName,
       registrationNumber: currentEffectiveRegNumber,
@@ -1277,30 +1396,67 @@ export default function App() {
 
   const handleConfirmDriveUpload = async () => {
     if (!pendingDriveConfirm) return;
+    setDriveUploadError(null);
     const token = getInMemoryDriveToken();
-    if (!token) {
-      showToast('error', 'Silakan masuk dengan akun Google terlebih dahulu untuk mengakses Drive.');
+    const webhookUrl = sheetsConfig.webhookUrl.trim();
+
+    const canUseOAuth = Boolean(token && isDriveEmailAllowedForActiveRegional);
+    const useAppsScriptDrive = !canUseOAuth && Boolean(webhookUrl);
+
+    if (token && !isDriveEmailAllowedForActiveRegional && !useAppsScriptDrive) {
+      const msg = `Akun Google ${driveAuthState.user?.email ?? ''} belum terdaftar untuk Regional ${
+        activeFormRegional?.code ?? ''
+      }. Masuk dengan akun ${activeFormRegional?.googleEmail || 'regional resmi'} atau aktifkan Apps Script.`;
+      setDriveUploadError({ message: msg, needsScriptUpdate: false });
+      showToast('error', msg);
       return;
     }
 
-    const { attachments: filesToUpload } = pendingDriveConfirm;
+    if (!canUseOAuth && !useAppsScriptDrive) {
+      const msg =
+        'Masuk dengan akun Google terlebih dahulu atau aktifkan Apps Script Web App untuk mengunggah berkas ke Google Drive.';
+      setDriveUploadError({ message: msg, needsScriptUpdate: false });
+      showToast('error', msg);
+      return;
+    }
+
+    const { attachments: filesToUpload, folderName } = pendingDriveConfirm;
     setIsUploadingDrive(true);
-    setDriveUploadProgress('Menyimpan data & menyiapkan folder Google Drive...');
+    setDriveUploadProgress(
+      useAppsScriptDrive
+        ? `Membuat folder "${folderName}" via Apps Script Drive...`
+        : `Membuat folder "${folderName}" di Google Drive...`
+    );
 
     try {
+      // Create/locate folder first so outdated Apps Script or missing Drive permissions fail cleanly
+      // before saving/incrementing certificate counters.
+      const folder = useAppsScriptDrive
+        ? await findOrCreateDriveFolderViaAppsScript(
+            webhookUrl,
+            folderName,
+            MQC_DRIVE_PARENT_FOLDER_ID
+          )
+        : await findOrCreateMualafDriveFolder(
+            token!,
+            folderName,
+            MQC_DRIVE_PARENT_FOLDER_ID
+          );
+
+      if (useAppsScriptDrive && !sheetsConfig.appsScriptSupportsDrive) {
+        const nextCfg: SheetsSyncConfig = {
+          ...sheetsConfig,
+          appsScriptSupportsDrive: true,
+        };
+        setSheetsConfig(nextCfg);
+        saveSheetsConfig(nextCfg);
+      }
+
+      setDriveUploadProgress('Menyimpan data sertifikat & menyiapkan berkas lampiran...');
       const saved = persistCertificate(true);
       if (!saved) {
         throw new Error('Gagal menyimpan data sertifikat sebelum mengunggah.');
       }
-
-      const folderName = buildDriveFolderName(saved.registrationNumber, saved.birthName);
-      setDriveUploadProgress(`Membuat folder "${folderName}" di Google Drive...`);
-
-      const folder = await findOrCreateMualafDriveFolder(
-        token,
-        folderName,
-        MQC_DRIVE_PARENT_FOLDER_ID
-      );
 
       const uploadedMeta: DriveUploadedFileMeta[] = [];
 
@@ -1318,13 +1474,23 @@ export default function App() {
         if (!slot.file) continue;
         setDriveUploadProgress(`Mengunggah ${slot.label} (${slot.file.name})...`);
         const safeOriginal = slot.file.name.replace(/\s+/g, '_');
-        const uploaded = await uploadBlobToDriveFolder({
-          accessToken: token,
-          folderId: folder.id,
-          blob: slot.file,
-          fileName: `${slot.prefix}_${safeOriginal}`,
-          label: slot.label,
-        });
+        const targetFileName = `${slot.prefix}_${safeOriginal}`;
+        const uploaded = useAppsScriptDrive
+          ? await uploadSingleFileViaAppsScript({
+              webhookUrl,
+              folderId: folder.id,
+              folderName: folder.name,
+              blob: slot.file,
+              fileName: targetFileName,
+              label: slot.label,
+            })
+          : await uploadBlobToDriveFolder({
+              accessToken: token!,
+              folderId: folder.id,
+              blob: slot.file,
+              fileName: targetFileName,
+              label: slot.label,
+            });
         uploadedMeta.push(uploaded);
       }
 
@@ -1333,13 +1499,22 @@ export default function App() {
         const pdfBlob = await capturePdfBlobForRecord(saved);
         if (pdfBlob) {
           const pdfName = buildPdfFilename(saved.registrationNumber, saved.birthName);
-          const uploadedPdf = await uploadBlobToDriveFolder({
-            accessToken: token,
-            folderId: folder.id,
-            blob: pdfBlob,
-            fileName: pdfName,
-            label: 'Sertifikat PDF',
-          });
+          const uploadedPdf = useAppsScriptDrive
+            ? await uploadSingleFileViaAppsScript({
+                webhookUrl,
+                folderId: folder.id,
+                folderName: folder.name,
+                blob: pdfBlob,
+                fileName: pdfName,
+                label: 'Sertifikat PDF',
+              })
+            : await uploadBlobToDriveFolder({
+                accessToken: token!,
+                folderId: folder.id,
+                blob: pdfBlob,
+                fileName: pdfName,
+                label: 'Sertifikat PDF',
+              });
           uploadedMeta.push(uploadedPdf);
         }
       }
@@ -1356,6 +1531,9 @@ export default function App() {
         ...prev,
         certificates: prev.certificates.map((c) => (c.id === saved.id ? updatedWithDrive : c)),
       }));
+      if (updatedWithDrive.source !== 'sheet') {
+        saveRecordToUnsyncedVault(updatedWithDrive);
+      }
 
       setAttachments(EMPTY_ATTACHMENTS);
       setPendingDriveConfirm(null);
@@ -1378,6 +1556,17 @@ export default function App() {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal mengunggah ke Google Drive.';
+      const isOutdated =
+        err instanceof AppsScriptDriveOutdatedError ||
+        (useAppsScriptDrive &&
+          (/belum mendukung|versi lama|folderId|HTTP 200|HTTP 400|HTTP 403|HTTP 502|Izin Google Drive/i.test(
+            msg
+          ) ||
+            true));
+      setDriveUploadError({
+        message: msg,
+        needsScriptUpdate: isOutdated,
+      });
       showToast('error', msg);
     } finally {
       setIsUploadingDrive(false);
@@ -1498,6 +1687,10 @@ export default function App() {
   };
 
   const handleDeleteCertificate = (id: string) => {
+    const target = db.certificates.find((c) => c.id === id);
+    if (target) {
+      removeRecordsFromUnsyncedVault([target]);
+    }
     setDb((prev) => ({
       ...prev,
       certificates: prev.certificates.filter((c) => c.id !== id),
@@ -1511,6 +1704,9 @@ export default function App() {
   const handleResolveDuplicates = (payload: DuplicateResolvePayload) => {
     const deleteIdSet = new Set(payload.deleteIds);
     const updatedMap = new Map(payload.updatedRecords.map((r) => [r.id, r]));
+    if (payload.deletedRecords.length > 0) {
+      removeRecordsFromUnsyncedVault(payload.deletedRecords);
+    }
 
     setDb((prev) => ({
       ...prev,
@@ -1598,6 +1794,7 @@ export default function App() {
         pic: updated.pic || '-',
         password: updated.accessCode || updated.code,
         active: updated.isActive !== false,
+        googleEmail: updated.googleEmail || '',
       });
     }
   };
@@ -1616,6 +1813,7 @@ export default function App() {
         pic: created.pic || '-',
         password: created.accessCode || created.code,
         active: created.isActive !== false,
+        googleEmail: created.googleEmail || '',
       });
     }
   };
@@ -1661,8 +1859,11 @@ export default function App() {
   };
 
   const handleRequestPushAllMualaf = (overrideConfig: SheetsSyncConfig) => {
-    const recordsToSync = lockedRegionalCode
-      ? db.certificates.filter((c) => c.regionalCode === lockedRegionalCode)
+    const normLocked = lockedRegionalCode ? lockedRegionalCode.trim().toUpperCase() : null;
+    const recordsToSync = normLocked
+      ? db.certificates.filter(
+          (c) => (c.regionalCode || '').trim().toUpperCase() === normLocked
+        )
       : db.certificates;
     requestAppendMualafConfirmation([...recordsToSync].reverse(), overrideConfig);
   };
@@ -1681,6 +1882,7 @@ export default function App() {
           isSigningInDrive={isSigningInDrive}
           isSyncingSheets={isSyncingSheets}
           unauthorizedDomainHost={unauthorizedDomainHost}
+          oauthAccessBlocked={oauthAccessBlocked}
           onSignInDrive={handleSignInDrive}
           onSignOutDrive={handleSignOutDrive}
           onAutoDiscoverDatabase={handleAutoDiscoverDatabase}
@@ -1794,7 +1996,7 @@ export default function App() {
 
               {pendingSheetsWrite.config.mode === 'google_api' && !driveAuthState.hasAccessToken && (
                 <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl space-y-2.5">
-                  <div className="text-amber-950 font-medium">
+                  <div className="text-amber-950 font-medium leading-relaxed">
                     Masuk dengan akun Google terlebih dahulu agar sistem dapat menulis ke Google
                     Sheets:
                   </div>
@@ -1803,6 +2005,77 @@ export default function App() {
                     loading={isSigningInDrive}
                     className="w-full"
                   />
+
+                  {oauthAccessBlocked && (
+                    <div className="p-3 bg-white border border-amber-300/80 rounded-xl space-y-2 text-[11px] text-amber-950">
+                      <div className="flex items-start gap-1.5 font-bold text-amber-900">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
+                        <span>Muncul &ldquo;Error 403: access_denied&rdquo;?</span>
+                      </div>
+                      <p className="text-slate-700 leading-relaxed">
+                        Status OAuth project masih <strong>Testing</strong>. Agar semua akun Google
+                        bisa masuk, klik <strong>Publish App</strong> di Google Cloud Audience — atau
+                        aktifkan <strong>Apps Script Web App</strong> (tanpa login Google sama
+                        sekali).
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <a
+                          href={GCP_OAUTH_AUDIENCE_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg"
+                        >
+                          Buka OAuth Audience
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingSheetsWrite(null);
+                            setShowSheetsModal(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-mqc-900 bg-mqc-50 border border-mqc-300 hover:bg-mqc-100 rounded-lg"
+                        >
+                          Atur Mode Apps Script
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {pendingSheetsWrite.kind === 'append_mualaf' && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                  <span>
+                    Data sudah aman di brankas lokal. Jika perlu tempel manual ke{' '}
+                    <strong className="text-slate-800">Database MQC 2026</strong>:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const tsv = buildDatabaseMqc2026Tsv(pendingSheetsWrite.records);
+                      try {
+                        await navigator.clipboard.writeText(tsv);
+                      } catch {
+                        const ta = document.createElement('textarea');
+                        ta.value = tsv;
+                        document.body.appendChild(ta);
+                        ta.select();
+                        document.execCommand('copy');
+                        document.body.removeChild(ta);
+                      }
+                      setCopiedPendingRows(true);
+                      window.setTimeout(() => setCopiedPendingRows(false), 2500);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-mqc-900 bg-white border border-slate-300 hover:bg-mqc-50 rounded-lg shrink-0"
+                  >
+                    {copiedPendingRows ? (
+                      <Check className="w-3.5 h-3.5 text-mqc-700" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    {copiedPendingRows ? 'Tersalin (12 Kolom)' : 'Salin Baris Sheets'}
+                  </button>
                 </div>
               )}
             </div>
@@ -1814,7 +2087,7 @@ export default function App() {
                 onClick={() => setPendingSheetsWrite(null)}
                 className="px-4 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl disabled:opacity-50"
               >
-                Lokal Saja
+                Simpan Lokal Dulu
               </button>
               <button
                 type="button"
@@ -2103,8 +2376,12 @@ export default function App() {
             driveUserEmail={driveAuthState.user?.email ?? null}
             driveHasToken={driveAuthState.hasAccessToken}
             isSigningInDrive={isSigningInDrive}
-            onSignInDrive={handleSignInDrive}
+            oauthAccessBlocked={oauthAccessBlocked}
+            appsScriptDriveReady={appsScriptDriveReady}
+            isPusat={isPusat}
+            onSignInDrive={(hint) => void handleSignInDrive(hint)}
             onSignOutDrive={handleSignOutDrive}
+            onOpenSheetsModal={() => setShowSheetsModal(true)}
             attachments={attachments}
             onChangeAttachments={setAttachments}
           />
@@ -2249,16 +2526,24 @@ export default function App() {
             <div className="p-5 space-y-4 text-xs">
               <div className="p-3.5 bg-mqc-50/80 border border-mqc-200/80 rounded-2xl space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-slate-600">Folder Induk Tujuan:</span>
-                  <a
-                    href={MQC_DRIVE_PARENT_FOLDER_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-mqc-800 hover:underline"
-                  >
-                    Arsip Sertifikat Mualaf MQC
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
+                  <span className="text-slate-600">
+                    {isPusat ? 'Folder Induk Tujuan:' : 'Tujuan Penyimpanan:'}
+                  </span>
+                  {isPusat ? (
+                    <a
+                      href={MQC_DRIVE_PARENT_FOLDER_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-mqc-800 hover:underline"
+                    >
+                      Arsip Sertifikat Mualaf MQC
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  ) : (
+                    <span className="font-semibold text-mqc-900 text-right">
+                      Arsip Berkas Regional {activeFormRegional?.code ?? lockedRegionalCode ?? '-'}
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-slate-600">Folder Baru yang Dibuat:</span>
@@ -2270,6 +2555,16 @@ export default function App() {
                   <span className="text-slate-600">Nama Mualaf:</span>
                   <span className="font-bold text-slate-900 uppercase text-right">
                     {pendingDriveConfirm.birthName}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Jalur Unggah Aktif:</span>
+                  <span className="font-semibold text-mqc-900 text-right">
+                    {driveAuthState.hasAccessToken && isDriveEmailAllowedForActiveRegional
+                      ? `Akun Google (${driveAuthState.user?.email ?? 'Drive API'})`
+                      : appsScriptDriveReady
+                        ? 'Apps Script Drive (Tanpa Login Google)'
+                        : 'Menunggu Login Google / Apps Script'}
                   </span>
                 </div>
               </div>
@@ -2299,17 +2594,197 @@ export default function App() {
                 )}
               </div>
 
-              {!driveAuthState.hasAccessToken && (
+              {driveAuthState.hasAccessToken && !isDriveEmailAllowedForActiveRegional && (
+                <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-2xl space-y-2 text-[11px] text-amber-950">
+                  <div className="flex items-start gap-1.5 font-bold text-amber-900">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
+                    <span>
+                      Akun Google {driveAuthState.user?.email} bukan akun terdaftar untuk Regional{' '}
+                      {activeFormRegional?.code}
+                    </span>
+                  </div>
+                  <p className="leading-relaxed">
+                    Akun terdaftar:{' '}
+                    <strong className="font-mono">{activeFormRegional?.googleEmail}</strong>.
+                    {appsScriptDriveReady
+                      ? ' Sistem akan otomatis menggunakan jalur Apps Script Drive jika Anda langsung klik Konfirmasi.'
+                      : ' Silakan ganti ke akun Google regional resmi di bawah ini.'}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={isSigningInDrive}
+                    onClick={() => void handleSignInDrive(activeRegionalLoginHint)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg disabled:opacity-60"
+                  >
+                    Ganti ke Akun Google Regional
+                  </button>
+                </div>
+              )}
+
+              {!driveAuthState.hasAccessToken && !appsScriptDriveReady && (
                 <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-2xl space-y-2.5">
-                  <div className="text-amber-950 font-medium">
-                    Anda belum masuk dengan akun Google pada sesi ini. Masuk terlebih dahulu agar
-                    folder dan lampiran dapat dibuat di Google Drive Anda:
+                  <div className="text-amber-950 font-medium leading-relaxed">
+                    Masuk dengan akun Google regional terlebih dahulu agar folder dan lampiran dapat
+                    dibuat di Google Drive:
                   </div>
                   <GoogleSignInButton
-                    onClick={() => void handleSignInDrive()}
+                    onClick={() => void handleSignInDrive(activeRegionalLoginHint)}
                     loading={isSigningInDrive}
                     className="w-full"
                   />
+
+                  {oauthAccessBlocked && (
+                    <div className="p-3 bg-white border border-amber-300/80 rounded-xl space-y-2 text-[11px] text-amber-950">
+                      <div className="flex items-start gap-1.5 font-bold text-amber-900">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
+                        <span>Muncul &ldquo;Error 403: access_denied&rdquo;?</span>
+                      </div>
+                      <p className="text-slate-700 leading-relaxed">
+                        Status OAuth project masih <strong>Testing</strong>. Klik{' '}
+                        <strong>Publish App</strong> atau tambahkan email regional di{' '}
+                        <strong>Test Users</strong> pada Google Cloud Audience — atau aktifkan{' '}
+                        <strong>Apps Script Web App</strong> untuk unggah KTP/KK/PDF tanpa login
+                        Google.
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <a
+                          href={GCP_OAUTH_AUDIENCE_URL}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg"
+                        >
+                          Buka OAuth Audience
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingDriveConfirm(null);
+                            setShowSheetsModal(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-mqc-900 bg-mqc-50 border border-mqc-300 hover:bg-mqc-100 rounded-lg"
+                        >
+                          Atur Mode Apps Script
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!driveAuthState.hasAccessToken && appsScriptDriveReady && !driveUploadError && (
+                <div
+                  className={`p-3 rounded-xl flex items-start gap-2 text-[11px] border ${
+                    sheetsConfig.appsScriptSupportsDrive === false
+                      ? 'bg-amber-50 border-amber-300 text-amber-950'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                  }`}
+                >
+                  {sheetsConfig.appsScriptSupportsDrive === false ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  )}
+                  <span className="leading-relaxed">
+                    {sheetsConfig.appsScriptSupportsDrive === false ? (
+                      <>
+                        <strong>Perlu Update Apps Script ke v3:</strong> Web App Anda terdeteksi
+                        masih versi lama. Perbarui kode Apps Script agar bisa buat folder &amp;
+                        unggah KTP/KK/PDF otomatis tanpa login Google.
+                      </>
+                    ) : (
+                      <>
+                        <strong>Siap Unggah Tanpa Login Google:</strong> File akan langsung masuk ke
+                        folder Drive MQC melalui Apps Script Web App yang sudah terhubung.
+                      </>
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {driveUploadError && (
+                <div className="p-3.5 bg-rose-50 border border-rose-300 rounded-2xl space-y-2.5 text-[11px] text-rose-950">
+                  <div className="flex items-start gap-2 font-bold text-rose-900">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span>Gagal Membuat Folder / Mengunggah ke Google Drive</span>
+                  </div>
+                  <p className="text-rose-900/90 leading-relaxed break-words">
+                    {driveUploadError.message}
+                  </p>
+
+                  {driveUploadError.needsScriptUpdate && (
+                    <div className="p-3 bg-white border border-rose-200 rounded-xl space-y-2 text-slate-700">
+                      <div className="font-bold text-slate-900">
+                        Cara Perbaiki (1 Menit — Berlaku Permanen di Semua Perangkat):
+                      </div>
+                      <ol className="list-decimal list-inside space-y-1 leading-relaxed">
+                        <li>
+                          Klik tombol <strong>Salin Script v3 (Support Drive)</strong> di bawah.
+                        </li>
+                        <li>
+                          Buka Spreadsheet <strong>Database MQC 2026</strong> →{' '}
+                          <strong>Ekstensi → Apps Script</strong>, ganti seluruh kode lama dengan
+                          kode v3 lalu klik <strong>Simpan</strong>.
+                        </li>
+                        <li>
+                          Klik <strong>Terapkan → Kelola deployment → Ikon Pensil (Edit)</strong> →
+                          ubah <strong>Versi</strong> menjadi <strong>Versi baru</strong> →{' '}
+                          <strong>Terapkan</strong> (setujui izin Google Drive jika muncul — URL{' '}
+                          <code className="font-mono">/exec</code> tetap sama!).
+                        </li>
+                      </ol>
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(APPS_SCRIPT_TEMPLATE);
+                            } catch {
+                              const ta = document.createElement('textarea');
+                              ta.value = APPS_SCRIPT_TEMPLATE;
+                              document.body.appendChild(ta);
+                              ta.select();
+                              document.execCommand('copy');
+                              document.body.removeChild(ta);
+                            }
+                            setCopiedDriveScript(true);
+                            window.setTimeout(() => setCopiedDriveScript(false), 2600);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-white bg-mqc-700 hover:bg-mqc-800 rounded-lg"
+                        >
+                          {copiedDriveScript ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          {copiedDriveScript
+                            ? 'Script v3 Tersalin!'
+                            : 'Salin Script v3 (Support Drive)'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingDriveConfirm(null);
+                            setDriveUploadError(null);
+                            setShowSheetsModal(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+                        >
+                          Buka Pengaturan Apps Script
+                        </button>
+                        {!driveAuthState.hasAccessToken && (
+                          <button
+                            type="button"
+                            disabled={isSigningInDrive}
+                            onClick={() => void handleSignInDrive(activeRegionalLoginHint)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 font-semibold text-mqc-900 bg-mqc-50 border border-mqc-300 hover:bg-mqc-100 rounded-lg disabled:opacity-60"
+                          >
+                            Atau Masuk Akun Google
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2325,14 +2800,21 @@ export default function App() {
               <button
                 type="button"
                 disabled={isUploadingDrive}
-                onClick={() => setPendingDriveConfirm(null)}
+                onClick={() => {
+                  setPendingDriveConfirm(null);
+                  setDriveUploadError(null);
+                }}
                 className="px-4 py-2.5 min-h-[44px] text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-xl disabled:opacity-50"
               >
                 Batal
               </button>
               <button
                 type="button"
-                disabled={isUploadingDrive || !driveAuthState.hasAccessToken}
+                disabled={
+                  isUploadingDrive ||
+                  (!(driveAuthState.hasAccessToken && isDriveEmailAllowedForActiveRegional) &&
+                    !appsScriptDriveReady)
+                }
                 onClick={() => void handleConfirmDriveUpload()}
                 className="inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl transition-colors disabled:opacity-50"
               >

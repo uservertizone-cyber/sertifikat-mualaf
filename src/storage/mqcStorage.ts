@@ -18,6 +18,7 @@ import { getTodayIsoDate } from '../utils/certificateUtils';
 import type { SheetsSyncConfig } from '../utils/sheetsSync';
 
 const STORAGE_KEY = 'mqc_certify_db_v1';
+const UNSYNCED_VAULT_KEY = 'mqc_certify_unsynced_vault_v1';
 const DRAFT_KEY = 'mqc_certify_draft_v1';
 const SHEETS_CONFIG_KEY = 'mqc_certify_sheets_v1';
 const PORTAL_SESSION_KEY = 'mqc_certify_portal_session_v1';
@@ -244,13 +245,133 @@ function ensureUniqueCertificateIds(records: CertificateRecord[]): CertificateRe
   });
 }
 
+function makeVaultMatchKeys(rec: {
+  id?: string;
+  registrationNumber?: string;
+  birthName?: string;
+  idNumber?: string;
+}): { idKey: string; regKey: string; nameIdKey: string } {
+  const idKey = (rec.id || '').trim();
+  const regKey = (rec.registrationNumber || '').trim().toUpperCase();
+  const nameClean = (rec.birthName || '').trim().toUpperCase();
+  const idNumClean = (rec.idNumber || '').trim().toUpperCase();
+  const nameIdKey = nameClean ? `${nameClean}|${idNumClean}` : '';
+  return { idKey, regKey, nameIdKey };
+}
+
+/**
+ * Dedicated lightweight backup vault for locally created/edited certificates that have NOT yet
+ * been verified as written into Google Sheets. Stored separately from STORAGE_KEY so quota
+ * overflows, sheet sync refreshes, or browser reloads never lose unsynced local entries.
+ */
+export function loadUnsyncedVaultRecords(): CertificateRecord[] {
+  try {
+    const raw = localStorage.getItem(UNSYNCED_VAULT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return ensureUniqueCertificateIds(
+      parsed.map((item) => ({
+        ...normalizeCertificate(item as Partial<CertificateRecord>),
+        source: 'local' as const,
+      }))
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecordToUnsyncedVault(record: CertificateRecord): void {
+  try {
+    const existing = loadUnsyncedVaultRecords();
+    const leanRecord: CertificateRecord = {
+      ...record,
+      photoDataUrl: '', // Keep vault tiny so it never hits localStorage quota
+      source: 'local',
+    };
+    const { idKey, regKey } = makeVaultMatchKeys(leanRecord);
+    const filtered = existing.filter((item) => {
+      const k = makeVaultMatchKeys(item);
+      if (idKey && k.idKey === idKey) return false;
+      if (regKey && k.regKey === regKey) return false;
+      return true;
+    });
+    localStorage.setItem(UNSYNCED_VAULT_KEY, JSON.stringify([leanRecord, ...filtered]));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function removeRecordsFromUnsyncedVault(
+  targets: Array<{
+    id?: string;
+    registrationNumber?: string;
+    birthName?: string;
+    idNumber?: string;
+  }>
+): void {
+  if (!targets || targets.length === 0) return;
+  try {
+    const existing = loadUnsyncedVaultRecords();
+    if (existing.length === 0) return;
+
+    const targetIds = new Set<string>();
+    const targetRegs = new Set<string>();
+    const targetNameIds = new Set<string>();
+    for (const t of targets) {
+      const k = makeVaultMatchKeys(t);
+      if (k.idKey) targetIds.add(k.idKey);
+      if (k.regKey) targetRegs.add(k.regKey);
+      if (k.nameIdKey) targetNameIds.add(k.nameIdKey);
+    }
+
+    const remaining = existing.filter((item) => {
+      const k = makeVaultMatchKeys(item);
+      if (k.idKey && targetIds.has(k.idKey)) return false;
+      if (k.regKey && targetRegs.has(k.regKey)) return false;
+      if (k.nameIdKey && targetNameIds.has(k.nameIdKey)) return false;
+      return true;
+    });
+
+    if (remaining.length === 0) {
+      localStorage.removeItem(UNSYNCED_VAULT_KEY);
+    } else {
+      localStorage.setItem(UNSYNCED_VAULT_KEY, JSON.stringify(remaining));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function hydrateMissingVaultRecords(records: CertificateRecord[]): CertificateRecord[] {
+  const vault = loadUnsyncedVaultRecords();
+  if (vault.length === 0) return records;
+
+  const existingRegs = new Set(
+    records.map((r) => (r.registrationNumber || '').trim().toUpperCase()).filter(Boolean)
+  );
+  const existingIds = new Set(records.map((r) => r.id));
+
+  const missingFromDb = vault.filter((v) => {
+    const reg = (v.registrationNumber || '').trim().toUpperCase();
+    if (existingIds.has(v.id)) return false;
+    if (reg && existingRegs.has(reg)) return false;
+    return true;
+  });
+
+  if (missingFromDb.length === 0) return records;
+  return ensureUniqueCertificateIds([...missingFromDb, ...records]);
+}
+
 export function loadDatabase(): MqcDatabase {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) {
       const seed = createSeedDatabase();
-      saveDatabase(seed);
-      return seed;
+      const restored = hydrateMissingVaultRecords(seed.certificates);
+      const nextSeed = { ...seed, certificates: restored };
+      saveDatabase(nextSeed);
+      return nextSeed;
     }
     const parsed = JSON.parse(raw) as Partial<MqcDatabase>;
     const validRegionals: Regional[] =
@@ -269,9 +390,15 @@ export function loadDatabase(): MqcDatabase {
 
     if (isUntouchedV1) {
       const upgraded = createSeedDatabase();
-      saveDatabase(upgraded);
-      return upgraded;
+      const restored = hydrateMissingVaultRecords(upgraded.certificates);
+      const nextUpgraded = { ...upgraded, certificates: restored };
+      saveDatabase(nextUpgraded);
+      return nextUpgraded;
     }
+
+    const normalizedCerts = Array.isArray(parsed.certificates)
+      ? ensureUniqueCertificateIds(parsed.certificates.map((c) => normalizeCertificate(c)))
+      : [];
 
     return {
       version: 2,
@@ -281,12 +408,14 @@ export function loadDatabase(): MqcDatabase {
           : INITIAL_GLOBAL_COUNTER,
       pusatAccessCode: parsed.pusatAccessCode || DEFAULT_PUSAT_ACCESS_CODE,
       regionals: validRegionals,
-      certificates: Array.isArray(parsed.certificates)
-        ? ensureUniqueCertificateIds(parsed.certificates.map((c) => normalizeCertificate(c)))
-        : [],
+      certificates: hydrateMissingVaultRecords(normalizedCerts),
     };
   } catch {
-    return createSeedDatabase();
+    const fallback = createSeedDatabase();
+    return {
+      ...fallback,
+      certificates: hydrateMissingVaultRecords(fallback.certificates),
+    };
   }
 }
 
@@ -357,6 +486,11 @@ export function parseImportedDatabaseJson(jsonText: string): MqcDatabase {
         typeof r.accessCode === 'string' && r.accessCode.trim()
           ? r.accessCode.trim().toUpperCase()
           : r.code.trim().toUpperCase(),
+      isActive: typeof r.isActive === 'boolean' ? r.isActive : true,
+      googleEmail:
+        typeof r.googleEmail === 'string' && r.googleEmail.trim()
+          ? r.googleEmail.trim()
+          : undefined,
     }));
 
   if (sanitizedRegionals.length === 0) {

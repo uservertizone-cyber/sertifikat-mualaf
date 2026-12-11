@@ -25,6 +25,8 @@ import {
 } from '../config/sheetsDefaults';
 import {
   FIREBASE_AUTH_DOMAINS_URL,
+  GCP_OAUTH_AUDIENCE_URL,
+  GCP_OAUTH_CONSENT_URL,
   type DriveSpreadsheetCandidate,
 } from '../services/googleDrive';
 import {
@@ -45,6 +47,7 @@ interface SheetsConnectModalProps {
   isSigningInDrive: boolean;
   isSyncingSheets: boolean;
   unauthorizedDomainHost?: string | null;
+  oauthAccessBlocked?: boolean;
   onSignInDrive: () => Promise<void>;
   onSignOutDrive: () => Promise<void>;
   onAutoDiscoverDatabase?: () => Promise<DriveSpreadsheetCandidate[]>;
@@ -77,6 +80,7 @@ export const SheetsConnectModal: React.FC<SheetsConnectModalProps> = ({
   isSigningInDrive,
   isSyncingSheets,
   unauthorizedDomainHost,
+  oauthAccessBlocked = false,
   onSignInDrive,
   onSignOutDrive,
   onAutoDiscoverDatabase,
@@ -536,6 +540,74 @@ export const SheetsConnectModal: React.FC<SheetsConnectModalProps> = ({
                 </div>
               )}
 
+              {oauthAccessBlocked && (
+                <div className="p-4 bg-amber-50 border border-amber-300/90 rounded-2xl space-y-2.5 text-xs text-amber-950">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <div className="font-bold">
+                        Login Google Diblokir (Error 403: access_denied — Mode Testing)
+                      </div>
+                      <p className="text-amber-900/90 leading-relaxed">
+                        Google membatasi login akun selain penguji karena status OAuth masih{' '}
+                        <strong>Testing</strong>. Pilih salah satu solusi di bawah agar{' '}
+                        <strong>semua akun Google &amp; semua perangkat regional</strong> bisa
+                        menyimpan ke Spreadsheet:
+                      </p>
+                    </div>
+                  </div>
+
+                  <ol className="list-decimal list-inside space-y-1 text-[11px] text-amber-950/90 bg-white border border-amber-200 rounded-xl p-3">
+                    <li>
+                      <strong>Buka Akses Semua Akun Google:</strong> Buka{' '}
+                      <strong>Google Cloud Console → Audience</strong> lalu klik{' '}
+                      <strong>&ldquo;Publish App&rdquo;</strong> (atau tambahkan email seperti{' '}
+                      <code className="font-mono font-semibold">mualafqurancenter@gmail.com</code>{' '}
+                      pada daftar <strong>Test users</strong>).
+                    </li>
+                    <li>
+                      <strong>Solusi Instan Tanpa Login Google (Direkomendasikan):</strong> Pasang{' '}
+                      <strong>Apps Script Web App</strong> (akses: <strong>Siapa saja / Anyone</strong>
+                      ) di tab sebelah agar semua admin regional bisa simpan otomatis ke{' '}
+                      <strong>Database MQC 2026</strong> tanpa pernah login OAuth Google.
+                    </li>
+                  </ol>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <a
+                      href={GCP_OAUTH_AUDIENCE_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-xl transition-colors"
+                    >
+                      1. Buka OAuth Audience (Publish / Test Users)
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                    <a
+                      href={GCP_OAUTH_CONSENT_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-amber-950 bg-white border border-amber-300 hover:bg-amber-100/70 rounded-xl transition-colors"
+                    >
+                      OAuth Consent Screen
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                    {!isFieldsLocked && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('apps_script');
+                          setErrorMsg(null);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-mqc-900 bg-white border border-mqc-300 hover:bg-mqc-50 rounded-xl transition-colors"
+                      >
+                        2. Pakai Apps Script Web App (Tanpa Login Google)
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Google OAuth Status */}
               <div className="p-3.5 bg-mqc-50/70 border border-mqc-200/80 rounded-2xl space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -674,14 +746,19 @@ export const SheetsConnectModal: React.FC<SheetsConnectModalProps> = ({
               {/* Step-by-step Apps Script instructions */}
               <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-4 space-y-2 text-xs text-slate-700 leading-relaxed">
                 <div className="font-semibold text-slate-900">
-                  Mode Apps Script Web App (Direkomendasikan untuk Multi-Perangkat):
+                  Mode Apps Script Web App v3 (Sheets 2 Arah + Upload Folder Google Drive):
                 </div>
                 <ol className="list-decimal list-inside space-y-1">
                   <li>Buka Google Spreadsheet MQC, pilih <strong>Ekstensi → Apps Script</strong>.</li>
-                  <li>Salin &amp; tempel kode terbaru di bawah (mendukung baca &amp; tulis 2 arah).</li>
                   <li>
-                    Klik <strong>Terapkan → Deployment Baru → Aplikasi Web</strong>, atur akses ke{' '}
-                    <strong>Siapa saja (Anyone)</strong>, lalu tempel URL Web App di bawah.
+                    Salin &amp; tempel kode <strong>v3 terbaru</strong> di bawah (mendukung baca/tulis
+                    Sheets 2 arah + buat folder &amp; unggah KTP/KK/PDF ke Drive tanpa login Google).
+                  </li>
+                  <li>
+                    Jika baru pertama kali: klik <strong>Terapkan → Deployment Baru → Aplikasi Web</strong>{' '}
+                    (Akses: <strong>Siapa saja / Anyone</strong>). Jika sudah pernah deploy: klik{' '}
+                    <strong>Terapkan → Kelola deployment → Edit (Pensil) → Versi baru → Terapkan</strong>{' '}
+                    agar URL <code className="font-mono">/exec</code> tetap sama di semua perangkat.
                   </li>
                 </ol>
                 <div className="pt-1 flex items-center justify-between gap-2">

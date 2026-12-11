@@ -5,7 +5,11 @@ import type {
   PortalUserAccount,
   Regional,
 } from '../types/mqc';
-import { formatNationalityLabel, getTodayIsoDate } from '../utils/certificateUtils';
+import {
+  formatIndonesianDateUppercase,
+  formatNationalityLabel,
+  getTodayIsoDate,
+} from '../utils/certificateUtils';
 import { clearInMemoryWorkspaceToken } from './googleDrive';
 
 export const DEFAULT_DATA_SHEET_NAME = 'Data_Mualaf';
@@ -40,6 +44,7 @@ export const USER_SHEET_HEADERS = [
   'Nama_PIC',
   'Password',
   'Status',
+  'Email_Google',
 ] as const;
 
 export function extractSpreadsheetId(input: string): string | null {
@@ -793,6 +798,7 @@ export function parseUserSheetValues(rows: string[][]): PortalUserAccount[] {
   const idxPic = findCol([/pic/, /koordinator/, /nama.*user/, /admin/], 3);
   const idxPass = findCol([/pass/, /sandi/, /pin/, /kode.*akses/], 4);
   const idxStatus = findCol([/status/, /aktif/, /active/], 5);
+  const idxEmail = findCol([/email.*google/, /google.*email/, /email/, /gmail/, /akun.*drive/], 6);
 
   const getCell = (row: string[], idx: number): string =>
     idx >= 0 && idx < row.length ? String(row[idx] ?? '').trim() : '';
@@ -817,6 +823,8 @@ export function parseUserSheetValues(rows: string[][]): PortalUserAccount[] {
       rawStatus === 'ya' ||
       rawStatus === 'true';
 
+    const googleEmail = getCell(row, idxEmail);
+
     users.push({
       regionalCode,
       wilayah: getCell(row, idxWilayah) || regionalCode,
@@ -824,6 +832,7 @@ export function parseUserSheetValues(rows: string[][]): PortalUserAccount[] {
       pic: getCell(row, idxPic) || '-',
       password,
       active,
+      googleEmail: googleEmail || undefined,
     });
   }
 
@@ -1483,6 +1492,7 @@ export async function seedUserSheetInGoogleApi(params: {
       'Admin Pusat MQC',
       pusatPassword,
       'Aktif',
+      '',
     ]);
   }
 
@@ -1496,6 +1506,7 @@ export async function seedUserSheetInGoogleApi(params: {
       reg.pic || '-',
       reg.accessCode || code,
       reg.isActive === false ? 'Nonaktif' : 'Aktif',
+      reg.googleEmail || '',
     ]);
   }
 
@@ -1530,7 +1541,7 @@ export async function upsertUserRowInGoogleApi(params: {
 
   const readUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
     spreadsheetId
-  )}/values/${encodeURIComponent(`'${actualSheetName}'!A1:F500`)}`;
+  )}/values/${encodeURIComponent(`'${actualSheetName}'!A1:G500`)}`;
   const readRes = await sheetsFetchJson<{ values?: string[][] }>(readUrl, accessToken);
   const allRows = readRes.values ?? [];
 
@@ -1542,6 +1553,7 @@ export async function upsertUserRowInGoogleApi(params: {
     user.pic,
     user.password,
     user.active ? 'Aktif' : 'Nonaktif',
+    user.googleEmail || '',
   ];
 
   // Find existing row index (1-based for Sheets A1 notation)
@@ -1559,7 +1571,7 @@ export async function upsertUserRowInGoogleApi(params: {
   if (foundRowNum > 0) {
     const updateUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
       spreadsheetId
-    )}/values/${encodeURIComponent(`'${actualSheetName}'!A${foundRowNum}:F${foundRowNum}`)}?valueInputOption=USER_ENTERED`;
+    )}/values/${encodeURIComponent(`'${actualSheetName}'!A${foundRowNum}:G${foundRowNum}`)}?valueInputOption=USER_ENTERED`;
     await sheetsFetchJson(updateUrl, accessToken, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },

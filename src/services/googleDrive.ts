@@ -59,6 +59,8 @@ export function getDriveAuthState(): {
 
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIREBASE_AUTH_DOMAINS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
+export const GCP_OAUTH_CONSENT_URL = `https://console.cloud.google.com/apis/credentials/consent?project=${firebaseConfig.projectId}`;
+export const GCP_OAUTH_AUDIENCE_URL = `https://console.cloud.google.com/auth/audience?project=${firebaseConfig.projectId}`;
 
 export class UnauthorizedDomainError extends Error {
   readonly hostname: string;
@@ -74,7 +76,45 @@ export class UnauthorizedDomainError extends Error {
   }
 }
 
-export async function signInWithGoogleDrive(): Promise<{
+export class OAuthAccessBlockedError extends Error {
+  readonly projectId: string;
+  readonly consentUrl: string;
+  readonly audienceUrl: string;
+
+  constructor(
+    projectId: string = FIREBASE_PROJECT_ID,
+    consentUrl: string = GCP_OAUTH_CONSENT_URL,
+    audienceUrl: string = GCP_OAUTH_AUDIENCE_URL
+  ) {
+    super(
+      'Login Google diblokir (Error 403: access_denied) karena status OAuth Google Cloud masih "Testing". Buka Google Cloud Console → OAuth Consent Screen / Audience lalu klik "Publish App" (atau tambahkan email penguji), ATAU aktifkan Apps Script Web App agar semua akun dapat menyimpan ke Spreadsheet tanpa login Google.'
+    );
+    this.name = 'OAuthAccessBlockedError';
+    this.projectId = projectId;
+    this.consentUrl = consentUrl;
+    this.audienceUrl = audienceUrl;
+  }
+}
+
+export function parseAllowedGoogleEmails(raw?: string): string[] {
+  return (raw || '')
+    .split(/[\s,;]+/)
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.includes('@'));
+}
+
+export function isEmailAuthorizedForRegional(
+  userEmail: string | null | undefined,
+  allowedRaw?: string
+): boolean {
+  const allowed = parseAllowedGoogleEmails(allowedRaw);
+  if (allowed.length === 0) return true; // No restriction set yet -> allow any signed-in account
+  const current = (userEmail || '').trim().toLowerCase();
+  if (!current) return false;
+  return allowed.includes(current);
+}
+
+export async function signInWithGoogleDrive(loginHint?: string): Promise<{
   user: User;
   accessToken: string;
 }> {
@@ -82,7 +122,10 @@ export async function signInWithGoogleDrive(): Promise<{
   for (const scope of WORKSPACE_SCOPES) {
     provider.addScope(scope);
   }
-  provider.setCustomParameters({ prompt: 'select_account' });
+  const cleanHint = parseAllowedGoogleEmails(loginHint)[0];
+  provider.setCustomParameters(
+    cleanHint ? { prompt: 'select_account', login_hint: cleanHint } : { prompt: 'select_account' }
+  );
 
   let result;
   try {
@@ -90,9 +133,23 @@ export async function signInWithGoogleDrive(): Promise<{
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code ?? '';
     const rawMsg = err instanceof Error ? err.message : '';
+    const combined = `${code} ${rawMsg}`.toLowerCase();
+
     if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
       const host = typeof window !== 'undefined' ? window.location.hostname : 'domain-anda';
       throw new UnauthorizedDomainError(host, FIREBASE_AUTH_DOMAINS_URL);
+    }
+    if (
+      combined.includes('access_denied') ||
+      combined.includes('403') ||
+      code === 'auth/admin-restricted-operation' ||
+      code === 'auth/operation-not-allowed'
+    ) {
+      throw new OAuthAccessBlockedError(
+        FIREBASE_PROJECT_ID,
+        GCP_OAUTH_CONSENT_URL,
+        GCP_OAUTH_AUDIENCE_URL
+      );
     }
     if (code === 'auth/popup-blocked') {
       throw new Error(
@@ -100,7 +157,9 @@ export async function signInWithGoogleDrive(): Promise<{
       );
     }
     if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      throw new Error('Jendela login Google ditutup sebelum selesai.');
+      throw new Error(
+        'Jendela login Google ditutup. Jika muncul "Error 403: access_denied", buka panduan akses semua akun Google di Pengaturan Sheets atau gunakan Mode Apps Script Web App (tanpa login Google).'
+      );
     }
     throw err;
   }
@@ -427,6 +486,12 @@ export function matchCertificatesWithDriveItems<
     let bestScore = 0;
 
     for (const entry of indexedItems) {
+      // Never link a Drive folder/file tagged with a different MQC regional code
+      const itemRegMatch = /\bMQC\s+([A-Z0-9_-]+)\b/.exec(entry.norm);
+      if (regCode && itemRegMatch && itemRegMatch[1] !== regCode) {
+        continue;
+      }
+
       let score = 0;
 
       // 1. Exact or contained full registration number (e.g. "602 MQC JMB 153 XII 2026")

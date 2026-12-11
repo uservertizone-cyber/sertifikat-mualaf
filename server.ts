@@ -6,7 +6,11 @@ import {
   validateCertificateWithGemini,
   type ValidateCertificatePayload,
 } from './server/certificateValidator';
-import { proxyAppsScriptGet, proxyPublicSpreadsheetCsv } from './server/sheetsProxy';
+import {
+  proxyAppsScriptGet,
+  proxyAppsScriptPost,
+  proxyPublicSpreadsheetCsv,
+} from './server/sheetsProxy';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,7 +19,7 @@ async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   // Server-side Gemini AI certificate form validation
   app.post('/api/ai/validate-certificate', async (req, res) => {
@@ -54,6 +58,20 @@ async function startServer() {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Gagal membaca data dari Apps Script Web App.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  // Server-side verified proxy for Google Apps Script Web App POST (returns real JSON status, never blind no-cors)
+  app.post('/api/sheets/apps-script', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { url?: unknown; payload?: unknown };
+      const targetUrl = typeof body.url === 'string' ? body.url : '';
+      const proxied = await proxyAppsScriptPost(targetUrl, body.payload);
+      res.status(proxied.status).type(proxied.contentType).send(proxied.body);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Gagal menulis data ke Apps Script Web App.';
       res.status(502).json({ error: message });
     }
   });

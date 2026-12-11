@@ -21,6 +21,7 @@ export interface PortalUserAccount {
   pic: string;
   password: string;
   active: boolean;
+  googleEmail?: string;
 }
 
 export interface Regional {
@@ -32,6 +33,7 @@ export interface Regional {
   wa: string;
   accessCode?: string;
   isActive?: boolean;
+  googleEmail?: string;
 }
 
 export interface DriveUploadedFileMeta {

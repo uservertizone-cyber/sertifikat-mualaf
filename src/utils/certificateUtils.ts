@@ -334,3 +334,37 @@ export function buildSpreadsheetTsv(certificates: CertificateRecord[], regionals
 
   return [headers, ...rows].map((row) => row.join('\t')).join('\n');
 }
+
+export function formatIndonesianDateUppercase(isoDate: string): string {
+  const trimmed = (isoDate || '').trim();
+  if (!trimmed) return '';
+  if (!/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return trimmed.toUpperCase();
+  const { year, month, day } = parseIsoDateParts(trimmed.slice(0, 10));
+  const monthId = MONTHS_ID[Math.max(0, Math.min(11, month - 1))].toUpperCase();
+  return `${String(day).padStart(2, '0')} ${monthId} ${year}`;
+}
+
+/**
+ * Builds exact 12-column tab-separated rows matching "Database MQC 2026" -> Data_Mualaf:
+ * Registration Number | Nama Lahir | Tempat Lahir | Tanggal Lahir | Alamat | Agama Sebelumnya |
+ * NIK/SIM/PASSPORT No. | Tanggal Masuk Islam | Tempat Masuk Islam | Status Verifikasi |
+ * Jenis Kelamin | Kewarganegaraan
+ */
+export function buildDatabaseMqc2026Tsv(certificates: CertificateRecord[]): string {
+  const clean = (val: unknown) => String(val ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+  const rows = certificates.map((cert) => [
+    clean(cert.registrationNumber),
+    clean(cert.birthName).toUpperCase(),
+    clean(cert.birthPlace).toUpperCase(),
+    clean(cert.birthDateText).toUpperCase(),
+    clean(cert.address).toUpperCase(),
+    cert.hideFormerReligion ? '(DISEMBUNYIKAN)' : clean(cert.formerReligion).toUpperCase(),
+    clean(cert.idNumber),
+    formatIndonesianDateUppercase(cert.ikrarDate || cert.issueDate),
+    clean(cert.ikrarLocation).toUpperCase(),
+    'Terverifikasi',
+    clean(cert.gender || '-'),
+    clean(cert.nationality === 'WNA' ? cert.countryName || 'WNA' : 'WNI'),
+  ]);
+  return rows.map((r) => r.join('\t')).join('\n');
+}
