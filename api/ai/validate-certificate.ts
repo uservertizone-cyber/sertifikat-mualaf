@@ -1,4 +1,5 @@
 import {
+  CertificateValidationApiError,
   validateCertificateWithGemini,
   type ValidateCertificatePayload,
 } from '../../server/certificateValidator';
@@ -27,8 +28,10 @@ export default async function handler(req: ServerlessReq, res: ServerlessRes) {
     const result = await validateCertificateWithGemini(body);
     res.status(200).json(result);
   } catch (err) {
+    const statusCode =
+      err instanceof CertificateValidationApiError ? err.statusCode : 500;
     const message =
       err instanceof Error ? err.message : 'Gagal menjalankan pemeriksaan data AI.';
-    res.status(500).json({ error: message });
+    res.status(statusCode).json({ error: message });
   }
 }

@@ -33,6 +33,9 @@ export function loadPortalSession(): PortalSession | null {
         role: 'pusat',
         regionalCode: null,
         displayName: parsed.displayName || 'Admin Pusat MQC',
+        googleEmail: typeof parsed.googleEmail === 'string' ? parsed.googleEmail : undefined,
+        googlePhotoUrl:
+          typeof parsed.googlePhotoUrl === 'string' ? parsed.googlePhotoUrl : undefined,
       };
     }
     if (parsed.role === 'regional' && typeof parsed.regionalCode === 'string' && parsed.regionalCode) {
@@ -40,6 +43,9 @@ export function loadPortalSession(): PortalSession | null {
         role: 'regional',
         regionalCode: parsed.regionalCode,
         displayName: parsed.displayName || `Admin Regional ${parsed.regionalCode}`,
+        googleEmail: typeof parsed.googleEmail === 'string' ? parsed.googleEmail : undefined,
+        googlePhotoUrl:
+          typeof parsed.googlePhotoUrl === 'string' ? parsed.googlePhotoUrl : undefined,
       };
     }
     return null;
@@ -507,6 +513,10 @@ export function parseImportedDatabaseJson(jsonText: string): MqcDatabase {
       typeof parsed.pusatAccessCode === 'string' && parsed.pusatAccessCode.trim()
         ? parsed.pusatAccessCode.trim()
         : DEFAULT_PUSAT_ACCESS_CODE,
+    pusatGoogleEmail:
+      typeof parsed.pusatGoogleEmail === 'string' && parsed.pusatGoogleEmail.trim()
+        ? parsed.pusatGoogleEmail.trim()
+        : undefined,
     regionals: sanitizedRegionals,
     certificates: ensureUniqueCertificateIds(
       parsed.certificates.map((c) => normalizeCertificate(c))

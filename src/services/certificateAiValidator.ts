@@ -136,10 +136,31 @@ export async function validateCertificateFormWithAI(params: {
   if (!response.ok) {
     let errMessage = `Gagal memanggil layanan pemeriksaan AI (HTTP ${response.status}).`;
     try {
-      const errBody = (await response.json()) as { error?: string };
-      if (errBody?.error) errMessage = errBody.error;
+      const errBody = (await response.json()) as {
+        error?: string | { code?: number; message?: string; status?: string };
+      };
+      if (typeof errBody?.error === 'string' && errBody.error.trim()) {
+        const raw = errBody.error.trim();
+        if (raw.startsWith('{') && raw.includes('503')) {
+          errMessage =
+            'Server AI sedang sibuk sementara (503). Silakan klik "Periksa Data dengan AI" lagi beberapa detik kemudian.';
+        } else {
+          errMessage = raw;
+        }
+      } else if (errBody?.error && typeof errBody.error === 'object') {
+        const code = errBody.error.code;
+        if (code === 503 || errBody.error.status === 'UNAVAILABLE') {
+          errMessage =
+            'Server AI sedang sibuk sementara (503). Silakan klik "Periksa Data dengan AI" lagi beberapa detik kemudian.';
+        } else if (errBody.error.message) {
+          errMessage = errBody.error.message;
+        }
+      }
     } catch {
-      // ignore non-JSON body
+      if (response.status === 503) {
+        errMessage =
+          'Server AI sedang sibuk sementara (503). Silakan klik "Periksa Data dengan AI" lagi beberapa detik kemudian.';
+      }
     }
     throw new Error(errMessage);
   }

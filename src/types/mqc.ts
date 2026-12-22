@@ -12,6 +12,8 @@ export interface PortalSession {
   role: PortalRole;
   regionalCode: string | null; // null when role === 'pusat'
   displayName: string;
+  googleEmail?: string;
+  googlePhotoUrl?: string;
 }
 
 export interface PortalUserAccount {
@@ -91,6 +93,7 @@ export interface MqcDatabase {
   version: number;
   lastGlobalCounter: number;
   pusatAccessCode?: string;
+  pusatGoogleEmail?: string;
   regionals: Regional[];
   certificates: CertificateRecord[];
 }

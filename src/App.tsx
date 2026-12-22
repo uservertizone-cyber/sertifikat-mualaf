@@ -28,6 +28,7 @@ import {
   type DriveDocumentAttachments,
 } from './components/GeneratorView';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
+import { LegalPageView, type LegalPageKind } from './components/LegalPageView';
 import { PortalLoginView } from './components/PortalLoginView';
 import { RegionalMasterView } from './components/RegionalMasterView';
 import { SheetsConnectModal } from './components/SheetsConnectModal';
@@ -51,6 +52,7 @@ import {
   MQC_DRIVE_PARENT_FOLDER_URL,
   OAuthAccessBlockedError,
   parseAllowedGoogleEmails,
+  signInWithGoogleAccount,
   signInWithGoogleDrive,
   signOutGoogleDrive,
   subscribeDriveAuth,
@@ -188,6 +190,39 @@ export default function App() {
   const [portalSession, setPortalSession] = useState<PortalSession | null>(() =>
     loadPortalSession()
   );
+  const [legalPage, setLegalPage] = useState<LegalPageKind | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const p = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+    const q = new URLSearchParams(window.location.search).get('page')?.toLowerCase();
+    if (p === '/privacy' || q === 'privacy') return 'privacy';
+    if (p === '/terms' || q === 'terms') return 'terms';
+    return null;
+  });
+
+  useEffect(() => {
+    const syncFromUrl = () => {
+      const p = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+      const q = new URLSearchParams(window.location.search).get('page')?.toLowerCase();
+      if (p === '/privacy' || q === 'privacy') {
+        setLegalPage('privacy');
+      } else if (p === '/terms' || q === 'terms') {
+        setLegalPage('terms');
+      } else {
+        setLegalPage(null);
+      }
+    };
+    window.addEventListener('popstate', syncFromUrl);
+    return () => window.removeEventListener('popstate', syncFromUrl);
+  }, []);
+
+  const handleNavigateLegal = useCallback((target: 'home' | LegalPageKind) => {
+    const nextPath = target === 'home' ? '/' : `/${target}`;
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setLegalPage(target === 'home' ? null : target);
+  }, []);
+
   const [sheetsConfig, setSheetsConfig] = useState<SheetsSyncConfig>(() => loadSheetsConfig());
   const [showSheetsModal, setShowSheetsModal] = useState(false);
   const [isSyncingSheets, setIsSyncingSheets] = useState(false);
@@ -428,7 +463,7 @@ export default function App() {
         pic: 'Admin Pusat MQC',
         password: pusatPass || DEFAULT_PUSAT_ACCESS_CODE,
         active: true,
-        googleEmail: '',
+        googleEmail: db.pusatGoogleEmail || '',
       },
       ...regionalsList.map((r) => ({
         regionalCode: r.code.toUpperCase(),
@@ -440,13 +475,24 @@ export default function App() {
         googleEmail: r.googleEmail || '',
       })),
     ],
-    []
+    [db.pusatGoogleEmail]
   );
 
   const handleSignInDrive = useCallback(
-    async (loginHint?: string) => {
+    async (loginHint?: string, requireWorkspaceScopes: boolean = false) => {
       setIsSigningInDrive(true);
       try {
+        const needsWorkspaceApi = requireWorkspaceScopes || !appsScriptDriveReady;
+        if (!needsWorkspaceApi) {
+          // Basic Google Account sign-in (no restricted Drive/Sheets scopes, no single-email lock)
+          const { user } = await signInWithGoogleAccount();
+          setUnauthorizedDomainHost(null);
+          setOauthAccessBlocked(false);
+          setDriveAuthState(getDriveAuthState());
+          showToast('success', `Masuk dengan akun Google (${user.email ?? user.displayName ?? 'Akun Anda'}).`);
+          return;
+        }
+
         const effectiveHint =
           typeof loginHint === 'string' && loginHint.trim() ? loginHint.trim() : undefined;
         const { user } = await signInWithGoogleDrive(effectiveHint);
@@ -479,7 +525,7 @@ export default function App() {
         setIsSigningInDrive(false);
       }
     },
-    [showToast, pendingSheetsWrite, pendingDriveConfirm, activeTab]
+    [appsScriptDriveReady, showToast, pendingSheetsWrite, pendingDriveConfirm, activeTab]
   );
 
   const handleSignOutDrive = useCallback(async () => {
@@ -1883,7 +1929,7 @@ export default function App() {
           isSyncingSheets={isSyncingSheets}
           unauthorizedDomainHost={unauthorizedDomainHost}
           oauthAccessBlocked={oauthAccessBlocked}
-          onSignInDrive={handleSignInDrive}
+          onSignInDrive={() => handleSignInDrive(undefined, true)}
           onSignOutDrive={handleSignOutDrive}
           onAutoDiscoverDatabase={handleAutoDiscoverDatabase}
           onSaveConfig={handleSaveSheetsConfig}
@@ -2001,7 +2047,7 @@ export default function App() {
                     Sheets:
                   </div>
                   <GoogleSignInButton
-                    onClick={() => void handleSignInDrive()}
+                    onClick={() => void handleSignInDrive(undefined, true)}
                     loading={isSigningInDrive}
                     className="w-full"
                   />
@@ -2150,6 +2196,11 @@ export default function App() {
     </>
   );
 
+  // Public Privacy Policy (/privacy) & Terms of Service (/terms) for Google OAuth Branding
+  if (legalPage) {
+    return <LegalPageView kind={legalPage} onNavigate={handleNavigateLegal} />;
+  }
+
   // Show Front Portal Gate if not signed into Admin Pusat or Admin Regional
   if (!portalSession) {
     return (
@@ -2157,6 +2208,7 @@ export default function App() {
         <PortalLoginView
           regionals={db.regionals}
           pusatAccessCode={db.pusatAccessCode || DEFAULT_PUSAT_ACCESS_CODE}
+          pusatGoogleEmail={db.pusatGoogleEmail}
           sheetsConfig={sheetsConfig}
           sheetsConnected={sheetsConnected}
           isSyncingSheets={isSyncingSheets}
@@ -2226,6 +2278,14 @@ export default function App() {
             <span className="hidden sm:inline-flex items-center px-2.5 py-0.5 text-[11px] font-semibold text-mqc-800 bg-mqc-50 border border-mqc-200 rounded-lg whitespace-nowrap truncate max-w-[190px]">
               {isPusat ? 'Admin Pusat' : `Regional ${portalSession.regionalCode}`}
             </span>
+            {(portalSession.googleEmail || driveAuthState.user?.email) && (
+              <span
+                title={portalSession.googleEmail || driveAuthState.user?.email || ''}
+                className="hidden xl:inline-flex items-center px-2 py-0.5 text-[11px] font-mono text-slate-600 bg-slate-100 border border-slate-200/80 rounded-lg whitespace-nowrap truncate max-w-[200px]"
+              >
+                {portalSession.googleEmail || driveAuthState.user?.email}
+              </span>
+            )}
           </div>
 
           {/* Zone 2: Desktop Navigation Links */}

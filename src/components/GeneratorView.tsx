@@ -1201,7 +1201,59 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
                   </div>
                 )}
 
-                {driveHasToken && driveUserEmail ? (
+                {appsScriptDriveReady ? (
+                  <div className="pt-2 border-t border-mqc-200/70 space-y-2">
+                    <div className="p-2.5 bg-emerald-50/90 border border-emerald-200 rounded-xl flex items-start gap-2 text-[11px] text-emerald-950">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                      <div className="leading-relaxed">
+                        <strong className="block text-emerald-900">
+                          Upload Otomatis Apps Script Drive Aktif
+                        </strong>
+                        KTP, KK, SIM/Passport &amp; PDF sertifikat langsung diunggah ke folder Drive
+                        melalui Apps Script Web App.
+                      </div>
+                    </div>
+                    {driveUserEmail ? (
+                      <div className="flex items-center justify-between gap-2 px-2.5 py-2 bg-white border border-mqc-200/80 rounded-xl text-xs">
+                        <div className="text-slate-700 truncate">
+                          Akun Google Anda:{' '}
+                          <strong className="text-mqc-900 font-mono text-[11px]">
+                            {driveUserEmail}
+                          </strong>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isSigningInDrive}
+                            onClick={() => onSignInDrive()}
+                            className="px-2 py-1 text-[11px] font-semibold text-mqc-900 bg-mqc-50 hover:bg-mqc-100 border border-mqc-200 rounded-lg whitespace-nowrap disabled:opacity-60"
+                          >
+                            Ganti Akun
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onSignOutDrive}
+                            aria-label="Putuskan akun Google"
+                            className="inline-flex items-center px-2 py-1 text-[11px] font-medium text-slate-600 bg-slate-50 border border-slate-200 hover:bg-slate-100 rounded-lg"
+                          >
+                            <LogOut className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isSigningInDrive}
+                        onClick={() => onSignInDrive()}
+                        className="w-full px-3 py-2 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors disabled:opacity-60"
+                      >
+                        {isSigningInDrive
+                          ? 'Membuka Login Google...'
+                          : 'Masuk dengan Akun Google Anda (Opsional)'}
+                      </button>
+                    )}
+                  </div>
+                ) : driveHasToken && driveUserEmail ? (
                   <div className="space-y-2 pt-2 border-t border-mqc-200/70">
                     <div className="flex items-center justify-between gap-2">
                       <div className="text-xs text-slate-700 truncate">
@@ -1237,40 +1289,16 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
                       </div>
                     )}
                   </div>
-                ) : appsScriptDriveReady ? (
-                  <div className="pt-2 border-t border-mqc-200/70 space-y-2">
-                    <div className="p-2.5 bg-emerald-50/90 border border-emerald-200 rounded-xl flex items-start gap-2 text-[11px] text-emerald-950">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                      <div className="leading-relaxed">
-                        <strong className="block text-emerald-900">
-                          Upload Otomatis Apps Script Drive Aktif
-                        </strong>
-                        KTP, KK, SIM/Passport &amp; PDF sertifikat bisa langsung diunggah ke folder
-                        Drive MQC tanpa login Google (bebas Error 403).
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={isSigningInDrive}
-                      onClick={() => onSignInDrive(primaryRegionalGoogleEmail)}
-                      className="w-full px-3 py-2 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors disabled:opacity-60"
-                    >
-                      {isSigningInDrive
-                        ? 'Membuka Login Google...'
-                        : primaryRegionalGoogleEmail
-                          ? `Opsional: Masuk dengan Google (${primaryRegionalGoogleEmail})`
-                          : 'Opsional: Masuk dengan Akun Google Regional'}
-                    </button>
-                  </div>
                 ) : (
                   <div className="pt-1.5 space-y-2">
                     <p className="text-[11px] text-slate-600 leading-relaxed">
-                      Masuk dengan akun Google regional untuk membuat folder arsip otomatis &amp;
+                      Masuk dengan akun Google Anda untuk membuat folder arsip otomatis &amp;
                       mengunggah lampiran ke Google Drive MQC.
                     </p>
                     <GoogleSignInButton
-                      onClick={() => onSignInDrive(primaryRegionalGoogleEmail)}
+                      onClick={() => onSignInDrive()}
                       loading={isSigningInDrive}
+                      label="Masuk dengan Akun Google"
                       className="w-full"
                     />
                   </div>

@@ -114,6 +114,58 @@ export function isEmailAuthorizedForRegional(
   return allowed.includes(current);
 }
 
+function mapFirebaseGooglePopupError(err: unknown): Error {
+  const code = (err as { code?: string })?.code ?? '';
+  const rawMsg = err instanceof Error ? err.message : '';
+  const combined = `${code} ${rawMsg}`.toLowerCase();
+
+  if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'domain-anda';
+    return new UnauthorizedDomainError(host, FIREBASE_AUTH_DOMAINS_URL);
+  }
+  if (
+    combined.includes('access_denied') ||
+    combined.includes('403') ||
+    code === 'auth/admin-restricted-operation' ||
+    code === 'auth/operation-not-allowed'
+  ) {
+    return new OAuthAccessBlockedError(
+      FIREBASE_PROJECT_ID,
+      GCP_OAUTH_CONSENT_URL,
+      GCP_OAUTH_AUDIENCE_URL
+    );
+  }
+  if (code === 'auth/popup-blocked') {
+    return new Error(
+      'Popup login Google diblokir browser. Izinkan popup untuk situs ini lalu coba lagi.'
+    );
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return new Error(
+      'Jendela login Google ditutup sebelum selesai. Jika muncul pesan "Error 403: access_denied", pemilik project perlu mengklik "Publish App" di Google Cloud OAuth Audience agar semua akun Google dapat masuk.'
+    );
+  }
+  return err instanceof Error ? err : new Error('Gagal masuk dengan akun Google.');
+}
+
+/**
+ * Basic Google Account sign-in (OpenID profile & email ONLY — zero restricted Drive/Sheets scopes).
+ * Lets every regional & central user sign in with their own personal Google account without
+ * triggering restricted Workspace API verification walls.
+ */
+export async function signInWithGoogleAccount(): Promise<{ user: User }> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+
+  try {
+    const result = await signInWithPopup(auth, provider);
+    notifyTokenListeners();
+    return { user: result.user };
+  } catch (err: unknown) {
+    throw mapFirebaseGooglePopupError(err);
+  }
+}
+
 export async function signInWithGoogleDrive(loginHint?: string): Promise<{
   user: User;
   accessToken: string;
@@ -131,37 +183,7 @@ export async function signInWithGoogleDrive(loginHint?: string): Promise<{
   try {
     result = await signInWithPopup(auth, provider);
   } catch (err: unknown) {
-    const code = (err as { code?: string })?.code ?? '';
-    const rawMsg = err instanceof Error ? err.message : '';
-    const combined = `${code} ${rawMsg}`.toLowerCase();
-
-    if (code === 'auth/unauthorized-domain' || rawMsg.includes('auth/unauthorized-domain')) {
-      const host = typeof window !== 'undefined' ? window.location.hostname : 'domain-anda';
-      throw new UnauthorizedDomainError(host, FIREBASE_AUTH_DOMAINS_URL);
-    }
-    if (
-      combined.includes('access_denied') ||
-      combined.includes('403') ||
-      code === 'auth/admin-restricted-operation' ||
-      code === 'auth/operation-not-allowed'
-    ) {
-      throw new OAuthAccessBlockedError(
-        FIREBASE_PROJECT_ID,
-        GCP_OAUTH_CONSENT_URL,
-        GCP_OAUTH_AUDIENCE_URL
-      );
-    }
-    if (code === 'auth/popup-blocked') {
-      throw new Error(
-        'Popup login Google diblokir browser. Izinkan popup untuk situs ini lalu coba lagi.'
-      );
-    }
-    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      throw new Error(
-        'Jendela login Google ditutup. Jika muncul "Error 403: access_denied", buka panduan akses semua akun Google di Pengaturan Sheets atau gunakan Mode Apps Script Web App (tanpa login Google).'
-      );
-    }
-    throw err;
+    throw mapFirebaseGooglePopupError(err);
   }
 
   const credential = GoogleAuthProvider.credentialFromResult(result);

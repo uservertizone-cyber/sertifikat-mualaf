@@ -1083,14 +1083,18 @@ export function mergeSyncedSheetData(
     }
   }
 
-  // 3. Apply password & active status from sheet "User"
+  // 3. Apply password, Google email & active status from sheet "User"
   let nextPusatPassword = prev.pusatAccessCode;
+  let nextPusatGoogleEmail = prev.pusatGoogleEmail;
   const userByCode = new Map<string, PortalUserAccount>();
   for (const u of sheetUsers) {
     const code = u.regionalCode.trim().toUpperCase();
     if (u.role === 'pusat' || code === 'PUSAT') {
       if (u.password.trim()) {
         nextPusatPassword = u.password.trim();
+      }
+      if (u.googleEmail && u.googleEmail.trim()) {
+        nextPusatGoogleEmail = u.googleEmail.trim();
       }
     } else {
       userByCode.set(code, u);
@@ -1136,6 +1140,7 @@ export function mergeSyncedSheetData(
     ...prev,
     lastGlobalCounter: maxGlobal,
     pusatAccessCode: nextPusatPassword,
+    pusatGoogleEmail: nextPusatGoogleEmail,
     regionals: nextRegionals,
     certificates: mergedCertificates,
   };

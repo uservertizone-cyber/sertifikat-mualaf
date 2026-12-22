@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  CertificateValidationApiError,
   validateCertificateWithGemini,
   type ValidateCertificatePayload,
 } from './server/certificateValidator';
@@ -28,9 +29,11 @@ async function startServer() {
       const result = await validateCertificateWithGemini(payload);
       res.status(200).json(result);
     } catch (err) {
+      const statusCode =
+        err instanceof CertificateValidationApiError ? err.statusCode : 500;
       const message =
         err instanceof Error ? err.message : 'Gagal menjalankan pemeriksaan data AI.';
-      res.status(500).json({ error: message });
+      res.status(statusCode).json({ error: message });
     }
   });
 

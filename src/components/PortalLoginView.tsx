@@ -1,23 +1,39 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Building2,
+  CheckCircle2,
+  ExternalLink,
   Eye,
   EyeOff,
   HelpCircle,
   Loader2,
   Lock,
+  LogOut,
   RefreshCw,
   ShieldCheck,
   Table2,
 } from 'lucide-react';
 import { DEFAULT_PUSAT_ACCESS_CODE, MQC_PORTAL_LOGO_URL } from '../data/seedRegionals';
+import {
+  FIREBASE_AUTH_DOMAINS_URL,
+  GCP_OAUTH_AUDIENCE_URL,
+  getDriveAuthState,
+  OAuthAccessBlockedError,
+  parseAllowedGoogleEmails,
+  signInWithGoogleAccount,
+  signOutGoogleDrive,
+  UnauthorizedDomainError,
+} from '../services/googleDrive';
 import type { PortalRole, PortalSession, Regional } from '../types/mqc';
 import type { SheetsSyncConfig } from '../utils/sheetsSync';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface PortalLoginViewProps {
   regionals: Regional[];
   pusatAccessCode: string;
+  pusatGoogleEmail?: string;
   sheetsConfig: SheetsSyncConfig;
   sheetsConnected: boolean;
   isSyncingSheets: boolean;
@@ -41,6 +57,7 @@ function matchesPortalPassword(enteredRaw: string, expectedRaw: string): boolean
 export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
   regionals,
   pusatAccessCode,
+  pusatGoogleEmail,
   sheetsConfig,
   sheetsConnected,
   isSyncingSheets,
@@ -58,8 +75,131 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [logoFallback, setLogoFallback] = useState(false);
 
+  const initialUser = getDriveAuthState().user;
+  const [googleUser, setGoogleUser] = useState<{
+    email: string;
+    displayName: string;
+    photoUrl?: string;
+  } | null>(
+    initialUser?.email
+      ? {
+          email: initialUser.email,
+          displayName: initialUser.displayName || initialUser.email,
+          photoUrl: initialUser.photoURL || undefined,
+        }
+      : null
+  );
+  const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
+  const [googleAuthAlert, setGoogleAuthAlert] = useState<{
+    kind: 'oauth_testing' | 'unauthorized_domain' | 'info' | 'error';
+    message: string;
+    host?: string;
+  } | null>(null);
+
   const selectedRegional =
     regionals.find((r) => r.code === selectedRegionalCode) ?? regionals[0];
+
+  const handleGooglePortalSignIn = async () => {
+    setIsGoogleSigningIn(true);
+    setErrorMsg(null);
+    setGoogleAuthAlert(null);
+
+    try {
+      const { user } = await signInWithGoogleAccount();
+      const emailRaw = (user.email || '').trim();
+      const emailLower = emailRaw.toLowerCase();
+      const displayName = (user.displayName || emailRaw).trim();
+      const photoUrl = user.photoURL || undefined;
+
+      if (!emailLower) {
+        setErrorMsg('Akun Google tidak memiliki alamat email yang terbaca.');
+        return;
+      }
+
+      setGoogleUser({ email: emailRaw, displayName, photoUrl });
+
+      // 1. Check if email is registered as Admin Pusat
+      const pusatEmails = parseAllowedGoogleEmails(pusatGoogleEmail);
+      const isRegisteredPusat = pusatEmails.includes(emailLower);
+
+      // 2. Check if email is registered in any Regional's Email_Google list
+      const matchedRegionals = regionals.filter(
+        (r) => r.isActive !== false && parseAllowedGoogleEmails(r.googleEmail).includes(emailLower)
+      );
+
+      if (role === 'pusat' && isRegisteredPusat) {
+        onLogin({
+          role: 'pusat',
+          regionalCode: null,
+          displayName: displayName ? `${displayName} · Pusat` : 'Admin Pusat MQC',
+          googleEmail: emailRaw,
+          googlePhotoUrl: photoUrl,
+        });
+        return;
+      }
+
+      if (matchedRegionals.length > 0) {
+        const preferred =
+          matchedRegionals.find((r) => r.code === selectedRegionalCode) ?? matchedRegionals[0];
+        onLogin({
+          role: 'regional',
+          regionalCode: preferred.code,
+          displayName: displayName
+            ? `${displayName} · ${preferred.code}`
+            : `Admin ${preferred.code} · ${preferred.name}`,
+          googleEmail: emailRaw,
+          googlePhotoUrl: photoUrl,
+        });
+        return;
+      }
+
+      if (isRegisteredPusat) {
+        onLogin({
+          role: 'pusat',
+          regionalCode: null,
+          displayName: displayName ? `${displayName} · Pusat` : 'Admin Pusat MQC',
+          googleEmail: emailRaw,
+          googlePhotoUrl: photoUrl,
+        });
+        return;
+      }
+
+      // 3. Google account signed in successfully, not yet mapped in sheet User -> let them pick regional & enter password once
+      setGoogleAuthAlert({
+        kind: 'info',
+        message: `Akun Google ${emailRaw} berhasil terhubung! Pilih wilayah & masukkan password di bawah untuk masuk (Admin Pusat dapat menambahkan email ini di Master Regional agar berikutnya langsung 1-klik masuk).`,
+      });
+    } catch (err) {
+      if (err instanceof OAuthAccessBlockedError) {
+        setGoogleAuthAlert({
+          kind: 'oauth_testing',
+          message:
+            'Login Google diblokir oleh Google Cloud (Error 403) karena status OAuth project masih "Testing". Pemilik project cukup klik "Publish App" di Google Cloud Audience agar SEMUA akun Google bisa masuk — sementara itu Anda tetap dapat masuk menggunakan password di bawah.',
+        });
+      } else if (err instanceof UnauthorizedDomainError) {
+        setGoogleAuthAlert({
+          kind: 'unauthorized_domain',
+          host: err.hostname,
+          message: `Domain "${err.hostname}" belum terdaftar di Firebase Authorized Domains. Tambahkan domain tersebut di Firebase Console, atau masuk menggunakan password di bawah.`,
+        });
+      } else {
+        const msg = err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.';
+        setGoogleAuthAlert({ kind: 'error', message: msg });
+      }
+    } finally {
+      setIsGoogleSigningIn(false);
+    }
+  };
+
+  const handleDisconnectGoogle = async () => {
+    try {
+      await signOutGoogleDrive();
+    } catch {
+      // ignore
+    }
+    setGoogleUser(null);
+    setGoogleAuthAlert(null);
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,7 +216,11 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
       onLogin({
         role: 'pusat',
         regionalCode: null,
-        displayName: 'Admin Pusat MQC',
+        displayName: googleUser?.displayName
+          ? `${googleUser.displayName} · Pusat`
+          : 'Admin Pusat MQC',
+        googleEmail: googleUser?.email,
+        googlePhotoUrl: googleUser?.photoUrl,
       });
       return;
     }
@@ -105,7 +249,11 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
     onLogin({
       role: 'regional',
       regionalCode: selectedRegional.code,
-      displayName: `Admin ${selectedRegional.code} · ${selectedRegional.name}`,
+      displayName: googleUser?.displayName
+        ? `${googleUser.displayName} · ${selectedRegional.code}`
+        : `Admin ${selectedRegional.code} · ${selectedRegional.name}`,
+      googleEmail: googleUser?.email,
+      googlePhotoUrl: googleUser?.photoUrl,
     });
   };
 
@@ -176,6 +324,107 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
               </button>
             </div>
 
+            {/* Direct Sign in with Own Google Account */}
+            <div className="space-y-2.5">
+              {googleUser ? (
+                <div className="p-3 bg-emerald-50/90 border border-emerald-200 rounded-2xl flex items-center justify-between gap-2.5 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <div className="min-w-0">
+                      <div className="font-semibold text-emerald-950 truncate">
+                        {googleUser.displayName}
+                      </div>
+                      <div className="text-[11px] font-mono text-emerald-800 truncate">
+                        {googleUser.email}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isGoogleSigningIn}
+                      onClick={() => void handleGooglePortalSignIn()}
+                      className="px-2.5 py-1.5 text-[11px] font-semibold text-mqc-900 bg-white border border-emerald-200 hover:bg-emerald-100 rounded-lg"
+                    >
+                      Ganti
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDisconnectGoogle()}
+                      aria-label="Putuskan akun Google"
+                      className="p-1.5 text-slate-500 hover:text-slate-800 bg-white border border-slate-200 rounded-lg"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <GoogleSignInButton
+                  onClick={() => void handleGooglePortalSignIn()}
+                  loading={isGoogleSigningIn}
+                  label={
+                    isGoogleSigningIn
+                      ? 'Membuka Login Google...'
+                      : 'Masuk dengan Akun Google Anda'
+                  }
+                  className="w-full"
+                />
+              )}
+
+              {googleAuthAlert && (
+                <div
+                  role="alert"
+                  className={`p-3 rounded-2xl border text-xs leading-relaxed space-y-2 ${
+                    googleAuthAlert.kind === 'info'
+                      ? 'bg-mqc-50 border-mqc-200 text-mqc-950'
+                      : googleAuthAlert.kind === 'oauth_testing' ||
+                          googleAuthAlert.kind === 'unauthorized_domain'
+                        ? 'bg-amber-50 border-amber-300 text-amber-950'
+                        : 'bg-red-50 border-red-200 text-red-900'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    {googleAuthAlert.kind === 'info' ? (
+                      <CheckCircle2 className="w-4 h-4 text-mqc-700 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    )}
+                    <span>{googleAuthAlert.message}</span>
+                  </div>
+                  {googleAuthAlert.kind === 'oauth_testing' && (
+                    <a
+                      href={GCP_OAUTH_AUDIENCE_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg"
+                    >
+                      Buka Google Cloud OAuth Audience (Klik Publish App)
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  {googleAuthAlert.kind === 'unauthorized_domain' && (
+                    <a
+                      href={FIREBASE_AUTH_DOMAINS_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg"
+                    >
+                      Buka Firebase Authorized Domains
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              )}
+
+              <div className="relative flex items-center py-0.5">
+                <div className="flex-grow border-t border-slate-200" />
+                <span className="shrink-0 mx-3 text-[11px] font-medium text-slate-400">
+                  atau masuk dengan password portal
+                </span>
+                <div className="flex-grow border-t border-slate-200" />
+              </div>
+            </div>
+
             <form onSubmit={handleSubmit} className="space-y-4">
               {errorMsg && (
                 <div
@@ -224,8 +473,9 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
                 <div className="p-3.5 bg-mqc-50 border border-mqc-200/80 rounded-2xl text-xs text-mqc-900 leading-relaxed">
                   <strong>Akses Admin Pusat:</strong> Memantau statistik seluruh {regionals.length}{' '}
                   cabang regional dari sheet <strong>{sheetsConfig.dataSheetName || 'Data_Mualaf'}</strong>,
-                  mengatur password per regional di sheet <strong>{sheetsConfig.userSheetName || 'User'}</strong>,
-                  dan mengekspor database nasional.
+                  mengatur password &amp; email Google per regional di sheet{' '}
+                  <strong>{sheetsConfig.userSheetName || 'User'}</strong>, dan mengekspor database
+                  nasional.
                 </div>
               )}
 
@@ -348,17 +598,24 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
                 className="w-full inline-flex items-center justify-center gap-1.5 text-xs font-medium text-mqc-800 hover:text-mqc-950 py-1.5"
               >
                 <HelpCircle className="w-3.5 h-3.5" />
-                {showGuide ? 'Sembunyikan panduan password' : 'Panduan password & sheet User'}
+                {showGuide ? 'Sembunyikan panduan login' : 'Panduan login Google & password'}
               </button>
 
               {showGuide && (
                 <div className="mt-2 p-3.5 bg-slate-50 border border-slate-200/80 rounded-2xl text-xs text-slate-600 space-y-1.5">
                   <div>
+                    <strong className="text-slate-800">Login Akun Google:</strong> Setiap pengurus
+                    dapat masuk dengan akun Google masing-masing. Jika email Google sudah didaftarkan
+                    Admin Pusat di kolom <strong>Email_Google</strong> (Master Regional / sheet{' '}
+                    <strong>{sheetsConfig.userSheetName || 'User'}</strong>), sistem otomatis membuka
+                    portal wilayahnya tanpa password.
+                  </div>
+                  <div>
                     <strong className="text-slate-800">Admin Regional:</strong> Password awal adalah{' '}
                     <code className="px-1.5 py-0.5 bg-white border border-slate-200 rounded font-mono font-semibold text-mqc-800">
                       {selectedRegional?.code ?? 'JMB'}
                     </code>{' '}
-                    (atau password kustom yang diatur pada sheet{' '}
+                    (atau password kustom di sheet{' '}
                     <strong>{sheetsConfig.userSheetName || 'User'}</strong>).
                   </div>
                   <div>
@@ -366,8 +623,7 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
                     <code className="px-1.5 py-0.5 bg-white border border-slate-200 rounded font-mono font-semibold text-mqc-800">
                       {DEFAULT_PUSAT_ACCESS_CODE}
                     </code>
-                    . Admin Pusat dapat mengubah password per regional langsung dari menu Master
-                    Regional maupun dari sheet <strong>{sheetsConfig.userSheetName || 'User'}</strong>.
+                    .
                   </div>
                 </div>
               )}
@@ -376,8 +632,17 @@ export const PortalLoginView: React.FC<PortalLoginViewProps> = ({
         </div>
       </main>
 
-      <footer className="py-4 text-center text-xs text-slate-500 px-4">
-        Yayasan Mualaf Quran Center Indonesia · mualaf.net
+      <footer className="py-4 text-center text-xs text-slate-500 px-4 space-y-1.5">
+        <div>Yayasan Mualaf Quran Center Indonesia · mualaf.net</div>
+        <div className="flex items-center justify-center gap-3 text-[11px]">
+          <a href="/privacy" className="text-mqc-700 hover:underline">
+            Kebijakan Privasi
+          </a>
+          <span className="text-slate-300">·</span>
+          <a href="/terms" className="text-mqc-700 hover:underline">
+            Syarat Layanan
+          </a>
+        </div>
       </footer>
     </div>
   );
