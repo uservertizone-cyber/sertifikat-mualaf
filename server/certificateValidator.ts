@@ -185,10 +185,10 @@ interface ModelCandidate {
   thinkingLevel?: 'low' | 'minimal';
 }
 
-// Free-tier-capable Gemini model fallback chain (primary + independent capacity pools)
+// Free-tier-capable Gemini model fallback chain (fastest low-latency model first for serverless safety)
 const MODEL_FALLBACK_CHAIN: readonly ModelCandidate[] = [
-  { model: 'gemini-helium', thinkingLevel: 'low' },
   { model: 'gemini-3.5-flash-lite' },
+  { model: 'gemini-helium', thinkingLevel: 'minimal' },
   { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
 ];
 

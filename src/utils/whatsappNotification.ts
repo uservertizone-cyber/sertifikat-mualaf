@@ -29,7 +29,13 @@ export interface AdminWaNotificationPayload {
   data: CertificateFormData;
   regional?: Regional;
   driveFolderUrl?: string;
+  drivePdfDownloadUrl?: string;
+  drivePdfViewUrl?: string;
   sentAt: Date;
+}
+
+export function buildDrivePdfDownloadUrl(fileId: string): string {
+  return `https://drive.google.com/uc?export=download&id=${encodeURIComponent(fileId.trim())}`;
 }
 
 export function formatIndonesianDateTime(dateInput: Date | string = new Date()): {
@@ -75,7 +81,15 @@ function formatReadableIsoDate(isoDate: string): string {
 }
 
 export function buildAdminNotificationMessage(payload: AdminWaNotificationPayload): string {
-  const { registrationNumber, data, regional, driveFolderUrl, sentAt } = payload;
+  const {
+    registrationNumber,
+    data,
+    regional,
+    driveFolderUrl,
+    drivePdfDownloadUrl,
+    drivePdfViewUrl,
+    sentAt,
+  } = payload;
 
   const regionalName = regional?.name ?? data.regionalCode;
   const regionalCode = (regional?.code ?? data.regionalCode).toUpperCase();
@@ -125,8 +139,17 @@ export function buildAdminNotificationMessage(payload: AdminWaNotificationPayloa
     `• Kolom KUA : ${data.showKuaColumn ? 'Ya (4 Kolom)' : 'Tidak (3 Kolom)'}`,
   ];
 
-  if (driveFolderUrl) {
-    lines.push(`• Folder Google Drive : ${driveFolderUrl}`);
+  if (drivePdfDownloadUrl || drivePdfViewUrl || driveFolderUrl) {
+    lines.push('', '*D. BERKAS & DOWNLOAD SERTIFIKAT*');
+    if (drivePdfDownloadUrl) {
+      lines.push(`• Download PDF Sertifikat : ${drivePdfDownloadUrl}`);
+    }
+    if (drivePdfViewUrl && drivePdfViewUrl !== drivePdfDownloadUrl) {
+      lines.push(`• Pratinjau PDF di Drive : ${drivePdfViewUrl}`);
+    }
+    if (driveFolderUrl) {
+      lines.push(`• Folder Google Drive : ${driveFolderUrl}`);
+    }
   }
 
   lines.push(

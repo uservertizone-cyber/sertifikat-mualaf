@@ -14,6 +14,7 @@ import {
   FilePlus2,
   FolderPlus,
   Loader2,
+  Lock,
   LogOut,
   Table2,
   X,
@@ -120,7 +121,10 @@ import {
   uploadSingleFileViaAppsScript,
   type SheetsSyncConfig,
 } from './utils/sheetsSync';
-import type { AdminWaNotificationPayload } from './utils/whatsappNotification';
+import {
+  buildDrivePdfDownloadUrl,
+  type AdminWaNotificationPayload,
+} from './utils/whatsappNotification';
 
 type ActiveTab = 'dashboard' | 'generator' | 'archive' | 'regionals';
 
@@ -185,6 +189,25 @@ function isSheetsConfigReady(cfg: SheetsSyncConfig): boolean {
   return Boolean(cfg.webhookUrl.trim() || extractSpreadsheetId(cfg.spreadsheetId));
 }
 
+function extractDrivePdfLinks(cert?: CertificateRecord | null): {
+  drivePdfDownloadUrl?: string;
+  drivePdfViewUrl?: string;
+} {
+  if (!cert?.driveUploadedFiles?.length) return {};
+  const pdfFile =
+    cert.driveUploadedFiles.find(
+      (f) =>
+        f.label.toLowerCase().includes('sertifikat') || f.name.toLowerCase().endsWith('.pdf')
+    ) ?? null;
+  if (!pdfFile) return {};
+  const fileId = pdfFile.id?.trim();
+  return {
+    drivePdfDownloadUrl: fileId ? buildDrivePdfDownloadUrl(fileId) : undefined,
+    drivePdfViewUrl:
+      pdfFile.webViewLink || (fileId ? `https://drive.google.com/file/d/${fileId}/view` : undefined),
+  };
+}
+
 export default function App() {
   const [db, setDb] = useState<MqcDatabase>(() => loadDatabase());
   const [portalSession, setPortalSession] = useState<PortalSession | null>(() =>
@@ -230,6 +253,10 @@ export default function App() {
   const [pendingSheetsWrite, setPendingSheetsWrite] = useState<PendingSheetsWrite | null>(null);
   const [isWritingSheets, setIsWritingSheets] = useState(false);
   const [pendingWaNotif, setPendingWaNotif] = useState<AdminWaNotificationPayload | null>(null);
+  const [waNotifContext, setWaNotifContext] = useState<{
+    cert: CertificateRecord;
+    banner?: string;
+  } | null>(null);
   const [unauthorizedDomainHost, setUnauthorizedDomainHost] = useState<string | null>(null);
   const [oauthAccessBlocked, setOauthAccessBlocked] = useState(false);
   const [copiedPendingRows, setCopiedPendingRows] = useState(false);
@@ -261,6 +288,7 @@ export default function App() {
 
   const [editingCertId, setEditingCertId] = useState<string | null>(null);
   const [editingRegNumber, setEditingRegNumber] = useState<string | null>(null);
+  const [hasUnsavedFormChanges, setHasUnsavedFormChanges] = useState<boolean>(true);
   const [reprintRecord, setReprintRecord] = useState<CertificateRecord | null>(null);
   const [pdfExportJob, setPdfExportJob] = useState<PdfExportJob | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -1228,6 +1256,7 @@ export default function App() {
     setActiveTab('dashboard');
     setEditingCertId(null);
     setEditingRegNumber(null);
+    setHasUnsavedFormChanges(true);
     setFormData(
       createInitialFormData(
         db.regionals,
@@ -1243,7 +1272,13 @@ export default function App() {
     setPortalSession(null);
     setEditingCertId(null);
     setEditingRegNumber(null);
+    setHasUnsavedFormChanges(true);
   };
+
+  const handleFormDataChange = useCallback((next: CertificateFormData) => {
+    setFormData(next);
+    setHasUnsavedFormChanges(true);
+  }, []);
 
   const persistCertificate = useCallback(
     (skipSheetsPrompt = false): CertificateRecord | null => {
@@ -1398,14 +1433,23 @@ export default function App() {
   const handleResetForm = useCallback(() => {
     setEditingCertId(null);
     setEditingRegNumber(null);
+    setHasUnsavedFormChanges(true);
     clearDraftForm();
     setAttachments(EMPTY_ATTACHMENTS);
     setFormData(createInitialFormData(db.regionals, lockedRegionalCode));
   }, [db.regionals, lockedRegionalCode]);
 
+  const activeSavedRecord = useMemo(
+    () => (editingCertId ? db.certificates.find((c) => c.id === editingCertId) ?? null : null),
+    [editingCertId, db.certificates]
+  );
+
+  const canDownloadCurrentCert = Boolean(activeSavedRecord && !hasUnsavedFormChanges);
+
   const handleSaveCertificate = (action: 'save' | 'print' | 'pdf') => {
     const saved = persistCertificate();
     if (!saved) return;
+    setHasUnsavedFormChanges(false);
 
     if (action === 'pdf') {
       setPdfExportJob({
@@ -1428,7 +1472,10 @@ export default function App() {
     }
   };
 
-  // Opens explicit confirmation dialog before any mutating Google Drive API call
+  // Opens single unified confirmation dialog for SIMPAN DATA:
+  // 1) Auto-create Drive folder + auto-upload Certificate PDF (+ attachments)
+  // 2) Auto-save row to Google Spreadsheet Data_Mualaf
+  // 3) Open WA Japri Admin MQC with embedded PDF download link & unlock Download PDF
   const handleRequestDriveUpload = (currentAttachments: DriveDocumentAttachments) => {
     const folderName = buildDriveFolderName(currentEffectiveRegNumber, formData.birthName);
     setDriveUploadError(null);
@@ -1436,7 +1483,10 @@ export default function App() {
       folderName,
       registrationNumber: currentEffectiveRegNumber,
       birthName: formData.birthName.trim(),
-      attachments: currentAttachments,
+      attachments: {
+        ...currentAttachments,
+        includeCertificatePdf: true,
+      },
     });
   };
 
@@ -1460,7 +1510,7 @@ export default function App() {
 
     if (!canUseOAuth && !useAppsScriptDrive) {
       const msg =
-        'Masuk dengan akun Google terlebih dahulu atau aktifkan Apps Script Web App untuk mengunggah berkas ke Google Drive.';
+        'Masuk dengan akun Google terlebih dahulu atau aktifkan Apps Script Web App untuk menyimpan data ke Google Drive & Spreadsheet.';
       setDriveUploadError({ message: msg, needsScriptUpdate: false });
       showToast('error', msg);
       return;
@@ -1470,12 +1520,12 @@ export default function App() {
     setIsUploadingDrive(true);
     setDriveUploadProgress(
       useAppsScriptDrive
-        ? `Membuat folder "${folderName}" via Apps Script Drive...`
-        : `Membuat folder "${folderName}" di Google Drive...`
+        ? `1/3 Membuat folder "${folderName}" di Google Drive...`
+        : `1/3 Membuat folder "${folderName}" di Google Drive...`
     );
 
     try {
-      // Create/locate folder first so outdated Apps Script or missing Drive permissions fail cleanly
+      // Step 1: Create/locate Drive folder first so outdated Apps Script or missing Drive permissions fail cleanly
       // before saving/incrementing certificate counters.
       const folder = useAppsScriptDrive
         ? await findOrCreateDriveFolderViaAppsScript(
@@ -1498,7 +1548,7 @@ export default function App() {
         saveSheetsConfig(nextCfg);
       }
 
-      setDriveUploadProgress('Menyimpan data sertifikat & menyiapkan berkas lampiran...');
+      setDriveUploadProgress('1/3 Menyimpan data sertifikat & menyiapkan berkas...');
       const saved = persistCertificate(true);
       if (!saved) {
         throw new Error('Gagal menyimpan data sertifikat sebelum mengunggah.');
@@ -1518,7 +1568,7 @@ export default function App() {
 
       for (const slot of fileSlots) {
         if (!slot.file) continue;
-        setDriveUploadProgress(`Mengunggah ${slot.label} (${slot.file.name})...`);
+        setDriveUploadProgress(`1/3 Mengunggah ${slot.label} (${slot.file.name})...`);
         const safeOriginal = slot.file.name.replace(/\s+/g, '_');
         const targetFileName = `${slot.prefix}_${safeOriginal}`;
         const uploaded = useAppsScriptDrive
@@ -1540,32 +1590,32 @@ export default function App() {
         uploadedMeta.push(uploaded);
       }
 
-      if (filesToUpload.includeCertificatePdf) {
-        setDriveUploadProgress('Membuat PDF Sertifikat 210×330 mm & mengunggah ke Drive...');
-        const pdfBlob = await capturePdfBlobForRecord(saved);
-        if (pdfBlob) {
-          const pdfName = buildPdfFilename(saved.registrationNumber, saved.birthName);
-          const uploadedPdf = useAppsScriptDrive
-            ? await uploadSingleFileViaAppsScript({
-                webhookUrl,
-                folderId: folder.id,
-                folderName: folder.name,
-                blob: pdfBlob,
-                fileName: pdfName,
-                label: 'Sertifikat PDF',
-              })
-            : await uploadBlobToDriveFolder({
-                accessToken: token!,
-                folderId: folder.id,
-                blob: pdfBlob,
-                fileName: pdfName,
-                label: 'Sertifikat PDF',
-              });
-          uploadedMeta.push(uploadedPdf);
-        }
+      // Always generate & upload the Certificate PDF into Google Drive automatically
+      let uploadedPdf: DriveUploadedFileMeta | null = null;
+      setDriveUploadProgress('1/3 Membuat PDF Sertifikat 210×330 mm & mengunggah ke Drive...');
+      const pdfBlob = await capturePdfBlobForRecord(saved);
+      if (pdfBlob) {
+        const pdfName = buildPdfFilename(saved.registrationNumber, saved.birthName);
+        uploadedPdf = useAppsScriptDrive
+          ? await uploadSingleFileViaAppsScript({
+              webhookUrl,
+              folderId: folder.id,
+              folderName: folder.name,
+              blob: pdfBlob,
+              fileName: pdfName,
+              label: 'Sertifikat PDF',
+            })
+          : await uploadBlobToDriveFolder({
+              accessToken: token!,
+              folderId: folder.id,
+              blob: pdfBlob,
+              fileName: pdfName,
+              label: 'Sertifikat PDF',
+            });
+        uploadedMeta.push(uploadedPdf);
       }
 
-      const updatedWithDrive: CertificateRecord = {
+      let finalRecord: CertificateRecord = {
         ...saved,
         driveFolderId: folder.id,
         driveFolderUrl: folder.webViewLink,
@@ -1575,33 +1625,107 @@ export default function App() {
 
       setDb((prev) => ({
         ...prev,
-        certificates: prev.certificates.map((c) => (c.id === saved.id ? updatedWithDrive : c)),
+        certificates: prev.certificates.map((c) => (c.id === saved.id ? finalRecord : c)),
       }));
-      if (updatedWithDrive.source !== 'sheet') {
-        saveRecordToUnsyncedVault(updatedWithDrive);
+      if (finalRecord.source !== 'sheet') {
+        saveRecordToUnsyncedVault(finalRecord);
       }
 
+      // Step 2: Automatically save row into Google Spreadsheet Data_Mualaf (single unified flow)
+      let sheetsSynced = false;
+      let sheetsWarning: string | null = null;
+      if (isSheetsConfigReady(sheetsConfig)) {
+        const targetTab = sheetsConfig.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+        setDriveUploadProgress(`2/3 Menyimpan data ke Google Spreadsheet (${targetTab})...`);
+        const spreadsheetId = extractSpreadsheetId(sheetsConfig.spreadsheetId);
+        const shouldUseAppsScriptSheets =
+          (sheetsConfig.mode === 'apps_script' && Boolean(webhookUrl)) ||
+          (!spreadsheetId && Boolean(webhookUrl)) ||
+          (!token && Boolean(webhookUrl));
+
+        try {
+          if (shouldUseAppsScriptSheets && webhookUrl) {
+            await pushRowsToGoogleSheets(webhookUrl, [finalRecord], db.regionals);
+            sheetsSynced = true;
+          } else if (token && spreadsheetId) {
+            await appendMualafRowsToGoogleApi({
+              accessToken: token,
+              spreadsheetId,
+              sheetName: targetTab,
+              records: [finalRecord],
+              regionals: db.regionals,
+            });
+            sheetsSynced = true;
+          } else {
+            sheetsWarning =
+              'Spreadsheet belum tersinkron (butuh login Google / Apps Script), data aman di brankas lokal.';
+          }
+
+          if (sheetsSynced) {
+            finalRecord = { ...finalRecord, source: 'sheet' };
+            removeRecordsFromUnsyncedVault([finalRecord]);
+            setDb((prev) => ({
+              ...prev,
+              certificates: prev.certificates.map((c) => (c.id === saved.id ? finalRecord : c)),
+            }));
+            const updatedCfg: SheetsSyncConfig = {
+              ...sheetsConfig,
+              lastSyncedAt: new Date().toISOString(),
+            };
+            setSheetsConfig(updatedCfg);
+            saveSheetsConfig(updatedCfg);
+          }
+        } catch (sheetErr) {
+          sheetsWarning =
+            sheetErr instanceof Error
+              ? `Folder Drive & PDF sukses, namun sinkron Spreadsheet tertunda: ${sheetErr.message}`
+              : 'Folder Drive & PDF sukses, namun sinkron Spreadsheet tertunda (data aman di brankas lokal).';
+        }
+      }
+
+      // Step 3: Unlock Download PDF & Print and open WhatsApp Japri Admin MQC with PDF download link
+      setHasUnsavedFormChanges(false);
       setAttachments(EMPTY_ATTACHMENTS);
       setPendingDriveConfirm(null);
-      showToast(
-        'success',
-        `Folder "${folder.name}" berhasil dibuat di Google Drive (${uploadedMeta.length} file terunggah).`
-      );
 
-      if (sheetsConfig.autoSync && isSheetsConfigReady(sheetsConfig)) {
-        requestAppendMualafConfirmation([updatedWithDrive]);
+      if (sheetsWarning) {
+        showToast('error', sheetsWarning);
+      } else {
+        showToast(
+          'success',
+          `Data tersimpan! Folder Drive (${uploadedMeta.length} file + PDF) & Spreadsheet berhasil diperbarui.`
+        );
       }
 
-      const driveRegional = db.regionals.find((r) => r.code === updatedWithDrive.regionalCode);
+      const driveRegional = db.regionals.find((r) => r.code === finalRecord.regionalCode);
+      const pdfLinks = uploadedPdf?.id
+        ? {
+            drivePdfDownloadUrl: buildDrivePdfDownloadUrl(uploadedPdf.id),
+            drivePdfViewUrl:
+              uploadedPdf.webViewLink ||
+              `https://drive.google.com/file/d/${uploadedPdf.id}/view`,
+          }
+        : extractDrivePdfLinks(finalRecord);
+
+      setWaNotifContext({
+        cert: finalRecord,
+        banner: sheetsSynced
+          ? `Folder Google Drive "${folder.name}" (${uploadedMeta.length} file termasuk PDF Sertifikat) dan Google Spreadsheet berhasil disimpan. Silakan kirim konfirmasi WA ke Admin MQC atau langsung unduh PDF.`
+          : sheetsWarning
+            ? sheetsWarning
+            : `Folder Google Drive "${folder.name}" (${uploadedMeta.length} file termasuk PDF Sertifikat) berhasil disimpan. Silakan kirim konfirmasi WA ke Admin MQC atau langsung unduh PDF.`,
+      });
       setPendingWaNotif({
-        registrationNumber: updatedWithDrive.registrationNumber,
-        data: updatedWithDrive,
+        registrationNumber: finalRecord.registrationNumber,
+        data: finalRecord,
         regional: driveRegional,
-        driveFolderUrl: updatedWithDrive.driveFolderUrl,
+        driveFolderUrl: finalRecord.driveFolderUrl,
+        drivePdfDownloadUrl: pdfLinks.drivePdfDownloadUrl,
+        drivePdfViewUrl: pdfLinks.drivePdfViewUrl,
         sentAt: new Date(),
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal mengunggah ke Google Drive.';
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan data ke Google Drive.';
       const isOutdated =
         err instanceof AppsScriptDriveOutdatedError ||
         (useAppsScriptDrive &&
@@ -1621,42 +1745,30 @@ export default function App() {
   };
 
   const handleDownloadCurrentPdf = () => {
-    if (formData.birthName.trim()) {
-      if (formData.isManualRegNumber && !formData.manualRegNumber.trim()) {
-        showToast('error', 'Nomor surat manual tidak boleh kosong.');
-        return;
-      }
-      const saved = persistCertificate();
-      if (!saved) return;
-      setPdfExportJob({
-        id: saved.id,
-        data: saved,
-        registrationNumber: saved.registrationNumber,
-        filename: buildPdfFilename(saved.registrationNumber, saved.birthName),
-        mode: 'download',
-      });
+    if (!canDownloadCurrentCert || !activeSavedRecord) {
+      showToast(
+        'error',
+        'Klik tombol SIMPAN DATA terlebih dahulu agar data masuk ke Google Drive & Spreadsheet sebelum mengunduh PDF.'
+      );
       return;
     }
 
     setPdfExportJob({
-      id: 'preview-blank',
-      data: formData,
-      registrationNumber: currentEffectiveRegNumber,
-      filename: 'Template_Sertifikat_MQC_210x330.pdf',
+      id: activeSavedRecord.id,
+      data: activeSavedRecord,
+      registrationNumber: activeSavedRecord.registrationNumber,
+      filename: buildPdfFilename(activeSavedRecord.registrationNumber, activeSavedRecord.birthName),
       mode: 'download',
     });
   };
 
   const handlePrintCurrentCertificate = () => {
-    if (formData.birthName.trim() && !editingCertId) {
-      if (formData.isManualRegNumber && !formData.manualRegNumber.trim()) {
-        showToast('error', 'Nomor surat manual tidak boleh kosong.');
-        return;
-      }
-      const saved = persistCertificate();
-      if (saved) {
-        showToast('success', `Data masuk ke Database Mualaf (${saved.registrationNumber}).`);
-      }
+    if (!canDownloadCurrentCert || !activeSavedRecord) {
+      showToast(
+        'error',
+        'Klik tombol SIMPAN DATA terlebih dahulu agar data masuk ke Google Drive & Spreadsheet sebelum mencetak sertifikat.'
+      );
+      return;
     }
     triggerPrint();
   };
@@ -1676,22 +1788,30 @@ export default function App() {
     const existingRecord = editingCertId
       ? db.certificates.find((c) => c.id === editingCertId)
       : undefined;
+    const pdfLinks = extractDrivePdfLinks(existingRecord);
+    setWaNotifContext(existingRecord ? { cert: existingRecord } : null);
     setPendingWaNotif({
       registrationNumber: currentEffectiveRegNumber,
       data: formData,
       regional: targetReg,
       driveFolderUrl: existingRecord?.driveFolderUrl,
+      drivePdfDownloadUrl: pdfLinks.drivePdfDownloadUrl,
+      drivePdfViewUrl: pdfLinks.drivePdfViewUrl,
       sentAt: new Date(),
     });
   };
 
   const handleNotifyArchiveWhatsApp = (cert: CertificateRecord) => {
     const targetReg = db.regionals.find((r) => r.code === cert.regionalCode);
+    const pdfLinks = extractDrivePdfLinks(cert);
+    setWaNotifContext({ cert });
     setPendingWaNotif({
       registrationNumber: cert.registrationNumber,
       data: cert,
       regional: targetReg,
       driveFolderUrl: cert.driveFolderUrl,
+      drivePdfDownloadUrl: pdfLinks.drivePdfDownloadUrl,
+      drivePdfViewUrl: pdfLinks.drivePdfViewUrl,
       sentAt: new Date(),
     });
   };
@@ -1699,6 +1819,7 @@ export default function App() {
   const handleEditCertificate = (cert: CertificateRecord) => {
     setEditingCertId(cert.id);
     setEditingRegNumber(cert.registrationNumber);
+    setHasUnsavedFormChanges(false);
     setFormData({
       regionalCode: cert.regionalCode,
       issueDate: cert.issueDate,
@@ -2170,7 +2291,23 @@ export default function App() {
       {pendingWaNotif && !pendingSheetsWrite && (
         <WhatsAppNotifModal
           payload={pendingWaNotif}
-          onClose={() => setPendingWaNotif(null)}
+          onClose={() => {
+            setPendingWaNotif(null);
+            setWaNotifContext(null);
+          }}
+          onDownloadPdf={
+            waNotifContext?.cert
+              ? () => handleDownloadCertificatePdf(waNotifContext.cert)
+              : undefined
+          }
+          isGeneratingPdf={
+            Boolean(
+              waNotifContext?.cert &&
+                pdfExportJob?.mode === 'download' &&
+                pdfExportJob.id === waNotifContext.cert.id
+            )
+          }
+          savedConfirmationBanner={waNotifContext?.banner}
         />
       )}
 
@@ -2348,14 +2485,25 @@ export default function App() {
                 type="button"
                 disabled={isGeneratingCurrentPdf}
                 onClick={handleDownloadCurrentPdf}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold text-white bg-mqc-600 hover:bg-mqc-700 rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                title={
+                  canDownloadCurrentCert
+                    ? 'Unduh file PDF Sertifikat (210×330 mm)'
+                    : 'Klik SIMPAN DATA terlebih dahulu agar data masuk ke Drive & Spreadsheet sebelum mengunduh PDF'
+                }
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                  canDownloadCurrentCert
+                    ? 'text-white bg-mqc-600 hover:bg-mqc-700'
+                    : 'text-slate-500 bg-slate-100 hover:bg-slate-200/80 border border-slate-200'
+                }`}
               >
                 {isGeneratingCurrentPdf ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
+                ) : canDownloadCurrentCert ? (
                   <Download className="w-3.5 h-3.5" />
+                ) : (
+                  <Lock className="w-3.5 h-3.5" />
                 )}
-                Download PDF
+                {canDownloadCurrentCert ? 'Download PDF' : 'Simpan Dulu'}
               </button>
             ) : (
               <button
@@ -2417,13 +2565,15 @@ export default function App() {
         {activeTab === 'generator' && (
           <GeneratorView
             formData={formData}
-            onChange={setFormData}
+            onChange={handleFormDataChange}
             regionals={db.regionals}
             existingCertificates={db.certificates}
             lockedRegionalCode={lockedRegionalCode}
             lastGlobalCounter={db.lastGlobalCounter}
             editingCertId={editingCertId}
             editingRegNumber={editingRegNumber}
+            canDownloadCurrentCert={canDownloadCurrentCert}
+            savedDriveFolderUrl={activeSavedRecord?.driveFolderUrl}
             onCancelEdit={handleResetForm}
             onSaveCertificate={handleSaveCertificate}
             onRequestDriveUpload={handleRequestDriveUpload}
@@ -2565,10 +2715,10 @@ export default function App() {
                 </span>
                 <div>
                   <h3 className="text-base font-bold text-slate-900">
-                    Konfirmasi Unggah ke Google Drive
+                    Konfirmasi SIMPAN DATA Mualaf
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Tinjau folder dan daftar file sebelum dikirim ke Google Drive
+                    Otomatis buat folder Google Drive + unggah PDF + simpan Spreadsheet + WA Admin
                   </p>
                 </div>
               </div>
@@ -2625,6 +2775,20 @@ export default function App() {
                       : appsScriptDriveReady
                         ? 'Apps Script Drive (Tanpa Login Google)'
                         : 'Menunggu Login Google / Apps Script'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Spreadsheet Tujuan:</span>
+                  <span className="font-semibold text-mqc-900 text-right">
+                    {isSheetsConfigReady(sheetsConfig)
+                      ? `${sheetsConfig.dataSheetName || DEFAULT_DATA_SHEET_NAME} (Otomatis)`
+                      : 'Penyimpanan Lokal (Sheets belum terhubung)'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-600">Notifikasi Admin MQC:</span>
+                  <span className="font-semibold text-mqc-900 text-right">
+                    Japri WA (Link Download PDF tersemat)
                   </span>
                 </div>
               </div>
@@ -2883,7 +3047,7 @@ export default function App() {
                 ) : (
                   <CloudUpload className="w-4 h-4" />
                 )}
-                {isUploadingDrive ? 'Mengunggah...' : 'Konfirmasi & Unggah ke Drive'}
+                {isUploadingDrive ? 'Menyimpan Data...' : 'Konfirmasi & SIMPAN DATA'}
               </button>
             </div>
           </div>
