@@ -349,6 +349,14 @@ export function removeRecordsFromUnsyncedVault(
   }
 }
 
+export function clearUnsyncedVault(): void {
+  try {
+    localStorage.removeItem(UNSYNCED_VAULT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function hydrateMissingVaultRecords(records: CertificateRecord[]): CertificateRecord[] {
   const vault = loadUnsyncedVaultRecords();
   if (vault.length === 0) return records;

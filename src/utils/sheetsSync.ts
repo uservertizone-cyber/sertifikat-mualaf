@@ -61,7 +61,7 @@ const DRIVE_FOLDER_ID = '1bVCJXSQEgA8uHXcoqOuJ4zdBP5gW67nT';
 // Folder Google Drive Arsip Sertifikat Mualaf (MQC Certify):
 const CERTIFY_DRIVE_FOLDER_ID = '${MQC_DRIVE_PARENT_FOLDER_ID}';
 const CERTIFY_USER_SHEET = 'User';
-const SCRIPT_VERSION = 3;
+const SCRIPT_VERSION = 4;
 
 const SHEET_NAMES = {
   USERS: 'Data_Users',
@@ -408,6 +408,16 @@ function doPost(e) {
       var seqRow3 = existingVals.length > 2 ? extractGlobalSeq(existingVals[2][regColIdx]) : null;
       var insertAtTop = seqRow2 !== null && seqRow3 !== null && seqRow2 > seqRow3;
 
+      var maxNoCol = 0;
+      for (var nr = 1; nr < existingVals.length; nr++) {
+        var rawNo = String(existingVals[nr][0] || '').trim();
+        if (/^\\d+$/.test(rawNo)) {
+          var parsedNo = Number(rawNo);
+          if (parsedNo > maxNoCol) maxNoCol = parsedNo;
+        }
+      }
+      var baseSeqNo = maxNoCol > 0 ? maxNoCol : Math.max(0, existingVals.length - 1);
+
       var rows = Array.isArray(body.rows) ? body.rows : [body];
       var inserted = 0;
       var skippedDuplicates = 0;
@@ -418,7 +428,7 @@ function doPost(e) {
           skippedDuplicates++;
           return;
         }
-        var rowSeq = existingVals.length + inserted;
+        var rowSeq = baseSeqNo + inserted + 1;
         var newRow = buildCertifyMualafRow(headers, item, rowSeq);
         if (insertAtTop) {
           dataSh.insertRowBefore(2);
@@ -435,6 +445,81 @@ function doPost(e) {
         inserted: inserted,
         skippedDuplicates: skippedDuplicates,
         actualSheetName: dataSh.getName()
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // ---- 3b. Action tambahan khusus MQC Certify (Hapus Baris Tertentu di Data_Mualaf oleh Admin) ----
+    if (action === 'delete_mualaf_rows') {
+      var delSh = ss.getSheetByName(body.sheetName || SHEET_NAMES.MUALAF) || ss.getSheetByName(SHEET_NAMES.MUALAF);
+      if (!delSh || delSh.getLastRow() < 2) {
+        return ContentService.createTextOutput(JSON.stringify({
+          status: 'ok',
+          deletedCount: 0,
+          actualSheetName: delSh ? delSh.getName() : SHEET_NAMES.MUALAF
+        })).setMimeType(ContentService.MimeType.JSON);
+      }
+
+      var allVals = delSh.getDataRange().getDisplayValues();
+      var hdrs = allVals[0] || [];
+      var rIdx = -1;
+      var nIdx = -1;
+      for (var ci = 0; ci < hdrs.length; ci++) {
+        var nh = normCertifyHeader(hdrs[ci]);
+        if (rIdx === -1 && /registration|\\bno\\b.*\\breg|\\bno\\b.*\\bsertif|\\bno\\b.*\\bsurat/.test(nh) && !/alamat|address/.test(nh)) {
+          rIdx = ci;
+        }
+        if (nIdx === -1 && /nama.*lahir|nama.*mualaf|nama.*lengkap|birth.*name|^nama$/.test(nh)) {
+          nIdx = ci;
+        }
+      }
+
+      var targets = Array.isArray(body.targets) ? body.targets : [];
+      var rowsToDelete = [];
+      for (var t = 0; t < targets.length; t++) {
+        var tReg = String(targets[t].registrationNumber || '').trim().toUpperCase().replace(/\\s+/g, ' ');
+        var tName = String(targets[t].birthName || '').trim().toUpperCase().replace(/\\s+/g, ' ');
+        for (var ri = allVals.length - 1; ri >= 1; ri--) {
+          if (rowsToDelete.indexOf(ri + 1) !== -1) continue;
+          var sReg = rIdx >= 0 ? String(allVals[ri][rIdx] || '').trim().toUpperCase().replace(/\\s+/g, ' ') : '';
+          var sName = nIdx >= 0 ? String(allVals[ri][nIdx] || '').trim().toUpperCase().replace(/\\s+/g, ' ') : '';
+          var matched = (rIdx >= 0 && nIdx >= 0)
+            ? (sReg === tReg && sName === tName)
+            : (rIdx >= 0 ? sReg === tReg : sName === tName);
+          if (matched) {
+            rowsToDelete.push(ri + 1);
+            break;
+          }
+        }
+      }
+
+      rowsToDelete.sort(function(a, b) { return b - a; });
+      rowsToDelete.forEach(function(rowNum) {
+        delSh.deleteRow(rowNum);
+      });
+
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        deletedCount: rowsToDelete.length,
+        actualSheetName: delSh.getName()
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // ---- 3c. Action tambahan khusus MQC Certify (Kosongkan Database Data_Mualaf oleh Admin, Header Tetap) ----
+    if (action === 'clear_mualaf_database') {
+      var clrSh = ss.getSheetByName(body.sheetName || SHEET_NAMES.MUALAF) || ss.getSheetByName(SHEET_NAMES.MUALAF);
+      if (!clrSh || clrSh.getLastRow() <= 1) {
+        return ContentService.createTextOutput(JSON.stringify({
+          status: 'ok',
+          deletedCount: 0,
+          actualSheetName: clrSh ? clrSh.getName() : SHEET_NAMES.MUALAF
+        })).setMimeType(ContentService.MimeType.JSON);
+      }
+      var totalDataRows = clrSh.getLastRow() - 1;
+      clrSh.deleteRows(2, totalDataRows);
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'ok',
+        deletedCount: totalDataRows,
+        actualSheetName: clrSh.getName()
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
@@ -559,6 +644,7 @@ export async function fetchAllFromAppsScript(webhookUrl: string): Promise<{
   driveItems: DriveArchiveItem[];
   matchedDriveCount: number;
   rawRowCount: number;
+  rawDataMatrix: string[][];
   supportsDriveUpload: boolean;
 }> {
   const cleanUrl = webhookUrl.trim();
@@ -659,6 +745,7 @@ export async function fetchAllFromAppsScript(webhookUrl: string): Promise<{
     driveItems: Array.isArray(json.driveItems) ? json.driveItems : [],
     matchedDriveCount,
     rawRowCount: rawDataMatrix.length,
+    rawDataMatrix,
     supportsDriveUpload: Boolean(
       json.supportsDriveUpload || (typeof json.scriptVersion === 'number' && json.scriptVersion >= 3)
     ),
@@ -789,6 +876,172 @@ export async function pushUsersToAppsScript(
   return {
     updatedUsers: typeof res.updatedUsers === 'number' ? res.updatedUsers : users.length,
   };
+}
+
+function normalizeHeaderSimple(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export async function deleteMualafRowsViaAppsScript(params: {
+  webhookUrl: string;
+  targetRecords: CertificateRecord[];
+  sheetName?: string;
+}): Promise<{ deletedCount: number; actualSheetName: string }> {
+  const { webhookUrl, targetRecords, sheetName = DEFAULT_DATA_SHEET_NAME } = params;
+  if (targetRecords.length === 0) {
+    return { deletedCount: 0, actualSheetName: sheetName };
+  }
+
+  const targets = targetRecords.map((r) => ({
+    registrationNumber: r.registrationNumber,
+    birthName: r.birthName,
+  }));
+
+  try {
+    const res = await postToAppsScriptVerified<{
+      status?: string;
+      deletedCount?: number;
+      actualSheetName?: string;
+      error?: string;
+    }>(webhookUrl, {
+      action: 'delete_mualaf_rows',
+      sheetName,
+      targets,
+    });
+    return {
+      deletedCount: typeof res.deletedCount === 'number' ? res.deletedCount : targets.length,
+      actualSheetName: res.actualSheetName || sheetName,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!/unknown action/i.test(msg)) {
+      throw err;
+    }
+
+    // Seamless fallback for already-deployed v3 Apps Script using its built-in syncSheet action
+    // Preserves header row and all untouched rows verbatim without altering any registration numbers!
+    const pulled = await fetchAllFromAppsScript(webhookUrl);
+    const matrix = pulled.rawDataMatrix;
+    const actualSheetName = pulled.dataSheetName || sheetName;
+    if (matrix.length <= 1) {
+      return { deletedCount: 0, actualSheetName };
+    }
+
+    const headers = matrix[0] ?? [];
+    const normHeaders = headers.map((h) => normalizeHeaderSimple(h));
+    const regCol = normHeaders.findIndex(
+      (h) =>
+        (/registration|\bno\b.*\breg|\bno\b.*\bsertif|\bno\b.*\bsurat/.test(h) &&
+          !/alamat|address/.test(h)) ||
+        h === 'registration number'
+    );
+    const nameCol = normHeaders.findIndex((h) =>
+      /nama.*lahir|nama.*mualaf|nama.*lengkap|birth.*name|^nama$/.test(h)
+    );
+
+    const norm = (s: string) => String(s || '').trim().toUpperCase().replace(/\s+/g, ' ');
+    const removeRowIndices = new Set<number>();
+
+    for (const target of targets) {
+      const tReg = norm(target.registrationNumber);
+      const tName = norm(target.birthName);
+      for (let i = matrix.length - 1; i >= 1; i -= 1) {
+        if (removeRowIndices.has(i)) continue;
+        const sReg = regCol >= 0 ? norm(matrix[i]?.[regCol] ?? '') : '';
+        const sName = nameCol >= 0 ? norm(matrix[i]?.[nameCol] ?? '') : '';
+        const isMatch =
+          regCol >= 0 && nameCol >= 0
+            ? sReg === tReg && sName === tName
+            : regCol >= 0
+              ? sReg === tReg
+              : sName === tName;
+        if (isMatch) {
+          removeRowIndices.add(i);
+          break;
+        }
+      }
+    }
+
+    if (removeRowIndices.size === 0) {
+      return { deletedCount: 0, actualSheetName };
+    }
+
+    const colWidth = Math.max(1, headers.length);
+    const remainingMatrix = matrix
+      .filter((_, idx) => idx === 0 || !removeRowIndices.has(idx))
+      .map((row) => {
+        const padded = row.slice(0, colWidth);
+        while (padded.length < colWidth) padded.push('');
+        return padded;
+      });
+
+    await postToAppsScriptVerified(webhookUrl, {
+      action: 'syncSheet',
+      sheetName: actualSheetName,
+      values: remainingMatrix,
+    });
+
+    return { deletedCount: removeRowIndices.size, actualSheetName };
+  }
+}
+
+export async function clearMualafDatabaseViaAppsScript(params: {
+  webhookUrl: string;
+  sheetName?: string;
+}): Promise<{ deletedCount: number; actualSheetName: string }> {
+  const { webhookUrl, sheetName = DEFAULT_DATA_SHEET_NAME } = params;
+
+  try {
+    const res = await postToAppsScriptVerified<{
+      status?: string;
+      deletedCount?: number;
+      actualSheetName?: string;
+      error?: string;
+    }>(webhookUrl, {
+      action: 'clear_mualaf_database',
+      sheetName,
+    });
+    return {
+      deletedCount: typeof res.deletedCount === 'number' ? res.deletedCount : 0,
+      actualSheetName: res.actualSheetName || sheetName,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (!/unknown action/i.test(msg)) {
+      throw err;
+    }
+
+    // Seamless fallback for already-deployed v3 Apps Script using its built-in syncSheet action
+    const pulled = await fetchAllFromAppsScript(webhookUrl);
+    const actualSheetName = pulled.dataSheetName || sheetName;
+    const existingHeaders =
+      pulled.rawDataMatrix.length > 0 && pulled.rawDataMatrix[0].length > 0
+        ? pulled.rawDataMatrix[0]
+        : [
+            'Registration Number',
+            'Nama Lahir',
+            'Tempat Lahir',
+            'Tanggal Lahir',
+            'Alamat',
+            'Agama Sebelumnya',
+            'NIK/SIM/PASSPORT No.',
+            'Tanggal Masuk Islam',
+            'Tempat Masuk Islam',
+            'Status Verifikasi',
+          ];
+    const deletedCount = Math.max(0, pulled.rawDataMatrix.length - 1);
+
+    await postToAppsScriptVerified(webhookUrl, {
+      action: 'syncSheet',
+      sheetName: actualSheetName,
+      values: [existingHeaders],
+    });
+
+    return { deletedCount, actualSheetName };
+  }
 }
 
 async function compressImageForAppsScript(
@@ -955,7 +1208,8 @@ export async function uploadSingleFileViaAppsScript(params: {
 export function mergeSyncedSheetData(
   prev: MqcDatabase,
   sheetRecords: CertificateRecord[],
-  sheetUsers: PortalUserAccount[]
+  sheetUsers: PortalUserAccount[],
+  authoritativeSheetPull = false
 ): MqcDatabase {
   // 1. Index existing records to preserve local-only photos & Drive links
   const localByReg = new Map<string, CertificateRecord>();
@@ -988,7 +1242,7 @@ export function mergeSyncedSheetData(
   };
 
   const mergedCertificates: CertificateRecord[] = [];
-  const hasFreshSheetData = sheetRecords.length > 0;
+  const shouldDropStaleSheetRows = authoritativeSheetPull || sheetRecords.length > 0;
 
   for (const sheetCert of sheetRecords) {
     const key = (sheetCert.registrationNumber || sheetCert.id).trim().toUpperCase();
@@ -1043,10 +1297,10 @@ export function mergeSyncedSheetData(
 
   const preservedLocalOnly: CertificateRecord[] = [];
   for (const localCert of localCandidates) {
-    // When a fresh authoritative pull from Google Sheets succeeded, drop stale previous 'sheet' rows
-    // so corrected column parsing or deleted spreadsheet rows take effect cleanly.
-    // NEVER drop 'local' (unsynced) records unless confirmed present in the live sheet!
-    if (hasFreshSheetData && localCert.source === 'sheet') {
+    // When a fresh authoritative pull from Google Sheets succeeded (including an emptied 0-row sheet),
+    // drop stale previous 'sheet' rows so deletions in Spreadsheet take effect cleanly.
+    // NEVER drop genuinely unsynced 'local' records unless confirmed present in the live sheet!
+    if (shouldDropStaleSheetRows && localCert.source === 'sheet') {
       continue;
     }
     const key = (localCert.registrationNumber || localCert.id).trim().toUpperCase();
@@ -1065,8 +1319,16 @@ export function mergeSyncedSheetData(
     mergedCertificates.unshift(...preservedLocalOnly);
   }
 
-  // 2. Compute highest counters from live Data_Mualaf records
-  let maxGlobal = prev.lastGlobalCounter;
+  // 3. Compute counters cleanly:
+  // - If authoritative Spreadsheet pull shows 0 total records (empty database), reset counters to 0
+  //   so the first new certificate starts cleanly with the new number.
+  // - If Spreadsheet has records, base counters on the actual highest numbers in the live database
+  //   (never inflated by hardcoded seed counters when the browser booted fresh without records),
+  //   while preserving non-decreasing monotonic counters once records exist so numbers never collide or shift!
+  const isDatabaseEmpty = authoritativeSheetPull && mergedCertificates.length === 0;
+  const isFreshBootSync = authoritativeSheetPull && prev.certificates.length === 0;
+
+  let maxGlobal = isDatabaseEmpty || isFreshBootSync ? 0 : prev.lastGlobalCounter;
   const regionalMaxMap = new Map<string, number>();
 
   for (const cert of mergedCertificates) {
@@ -1083,7 +1345,7 @@ export function mergeSyncedSheetData(
     }
   }
 
-  // 3. Apply password, Google email & active status from sheet "User"
+  // 4. Apply password, Google email & active status from sheet "User"
   let nextPusatPassword = prev.pusatAccessCode;
   let nextPusatGoogleEmail = prev.pusatGoogleEmail;
   const userByCode = new Map<string, PortalUserAccount>();
@@ -1105,10 +1367,16 @@ export function mergeSyncedSheetData(
     const code = reg.code.toUpperCase();
     const sheetUser = userByCode.get(code);
     const syncedCounter = regionalMaxMap.get(code);
+    const nextRegionalCounter = isDatabaseEmpty
+      ? 0
+      : isFreshBootSync
+        ? syncedCounter ?? 0
+        : typeof syncedCounter === 'number'
+          ? Math.max(reg.lastCounter, syncedCounter)
+          : reg.lastCounter;
     return {
       ...reg,
-      lastCounter:
-        typeof syncedCounter === 'number' ? Math.max(reg.lastCounter, syncedCounter) : reg.lastCounter,
+      lastCounter: nextRegionalCounter,
       pic: sheetUser?.pic && sheetUser.pic !== '-' ? sheetUser.pic : reg.pic,
       accessCode: sheetUser?.password ? sheetUser.password : reg.accessCode,
       isActive: sheetUser ? sheetUser.active : reg.isActive ?? true,

@@ -63,6 +63,7 @@ import {
 } from './services/googleDrive';
 import {
   appendMualafRowsToGoogleApi,
+  clearMualafSheetInGoogleApi,
   DEFAULT_DATA_SHEET_NAME,
   DEFAULT_USER_SHEET_NAME,
   deleteMualafRowsFromGoogleApi,
@@ -71,12 +72,14 @@ import {
   fetchPortalUsersFromGoogleApi,
   fetchPublicMualafAndUsersFallback,
   inspectSpreadsheetMetadata,
+  parseRegNumberCounters,
   seedUserSheetInGoogleApi,
   upsertUserRowInGoogleApi,
 } from './services/googleSheets';
 import { getDeploymentLockedSheetsConfig } from './config/sheetsDefaults';
 import {
   clearDraftForm,
+  clearUnsyncedVault,
   exportDatabaseJson,
   loadDatabase,
   loadDraftForm,
@@ -113,6 +116,8 @@ import {
 import {
   APPS_SCRIPT_TEMPLATE,
   AppsScriptDriveOutdatedError,
+  clearMualafDatabaseViaAppsScript,
+  deleteMualafRowsViaAppsScript,
   fetchAllFromAppsScript,
   findOrCreateDriveFolderViaAppsScript,
   mergeSyncedSheetData,
@@ -160,6 +165,13 @@ type PendingSheetsWrite =
       kind: 'delete_mualaf_rows';
       config: SheetsSyncConfig;
       records: CertificateRecord[];
+      title: string;
+      description: string;
+    }
+  | {
+      kind: 'clear_mualaf_database';
+      config: SheetsSyncConfig;
+      totalCount: number;
       title: string;
       description: string;
     }
@@ -252,6 +264,7 @@ export default function App() {
   const [isMatchingDriveLinks, setIsMatchingDriveLinks] = useState(false);
   const [pendingSheetsWrite, setPendingSheetsWrite] = useState<PendingSheetsWrite | null>(null);
   const [isWritingSheets, setIsWritingSheets] = useState(false);
+  const [isDeletingDatabase, setIsDeletingDatabase] = useState(false);
   const [pendingWaNotif, setPendingWaNotif] = useState<AdminWaNotificationPayload | null>(null);
   const [waNotifContext, setWaNotifContext] = useState<{
     cert: CertificateRecord;
@@ -591,40 +604,35 @@ export default function App() {
           let appsScriptError: Error | null = null;
           try {
             const pulled = await fetchAllFromAppsScript(cfg.webhookUrl);
-            if (pulled.records.length > 0 || !extractedSheetId) {
-              setDb((prev) => mergeSyncedSheetData(prev, pulled.records, pulled.users));
-              const updatedCfg: SheetsSyncConfig = {
-                ...cfg,
-                mode: 'apps_script',
-                spreadsheetId: pulled.spreadsheetId || cfg.spreadsheetId,
-                spreadsheetTitle: pulled.title || cfg.spreadsheetTitle,
-                dataSheetName: pulled.dataSheetName || cfg.dataSheetName,
-                userSheetName: pulled.userSheetName || cfg.userSheetName,
-                appsScriptSupportsDrive: pulled.supportsDriveUpload,
-                lastSyncedAt: new Date().toISOString(),
-              };
-              setSheetsConfig(updatedCfg);
-              saveSheetsConfig(updatedCfg);
-              if (pulled.records.length === 0) {
-                showToast(
-                  'error',
-                  `Tab "${updatedCfg.dataSheetName || DEFAULT_DATA_SHEET_NAME}" terbaca (${pulled.rawRowCount} baris mentah), namun 0 data mualaf terdeteksi. Pastikan baris header memiliki kolom Nama / No. Registrasi dan perbarui kode Apps Script 2 Arah.`
-                );
-              } else {
-                const driveExtra =
-                  pulled.matchedDriveCount > 0
-                    ? ` · ${pulled.matchedDriveCount} link Drive cocok`
-                    : '';
-                showToast(
-                  'success',
-                  `Sinkronisasi berhasil: ${pulled.records.length} data dari ${updatedCfg.dataSheetName || DEFAULT_DATA_SHEET_NAME} & ${pulled.users.length} akun dari ${updatedCfg.userSheetName || DEFAULT_USER_SHEET_NAME}${driveExtra}.`
-                );
-              }
-              return;
+            setDb((prev) => mergeSyncedSheetData(prev, pulled.records, pulled.users, true));
+            const updatedCfg: SheetsSyncConfig = {
+              ...cfg,
+              mode: 'apps_script',
+              spreadsheetId: pulled.spreadsheetId || cfg.spreadsheetId,
+              spreadsheetTitle: pulled.title || cfg.spreadsheetTitle,
+              dataSheetName: pulled.dataSheetName || cfg.dataSheetName,
+              userSheetName: pulled.userSheetName || cfg.userSheetName,
+              appsScriptSupportsDrive: pulled.supportsDriveUpload,
+              lastSyncedAt: new Date().toISOString(),
+            };
+            setSheetsConfig(updatedCfg);
+            saveSheetsConfig(updatedCfg);
+            if (pulled.records.length === 0) {
+              showToast(
+                'success',
+                `Sinkronisasi selesai: Tab "${updatedCfg.dataSheetName || DEFAULT_DATA_SHEET_NAME}" saat ini kosong (0 data). Pembuatan sertifikat baru akan menggunakan penomoran baru dan tetap terkunci.`
+              );
+            } else {
+              const driveExtra =
+                pulled.matchedDriveCount > 0
+                  ? ` · ${pulled.matchedDriveCount} link Drive cocok`
+                  : '';
+              showToast(
+                'success',
+                `Sinkronisasi berhasil: ${pulled.records.length} data dari ${updatedCfg.dataSheetName || DEFAULT_DATA_SHEET_NAME} & ${pulled.users.length} akun dari ${updatedCfg.userSheetName || DEFAULT_USER_SHEET_NAME}${driveExtra}.`
+              );
             }
-            appsScriptError = new Error(
-              `Apps Script mengembalikan 0 data mualaf dari tab "${pulled.dataSheetName || dataTab}". Mencoba tarik langsung dari Spreadsheet ID...`
-            );
+            return;
           } catch (err) {
             appsScriptError = err instanceof Error ? err : new Error('Gagal menarik dari Apps Script.');
           }
@@ -636,8 +644,8 @@ export default function App() {
               dataTab,
               userTab
             );
-            if (pub.reachable && pub.records.length > 0) {
-              setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users));
+            if (pub.reachable) {
+              setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users, true));
               const updatedCfg: SheetsSyncConfig = {
                 ...cfg,
                 spreadsheetId: extractedSheetId,
@@ -648,7 +656,9 @@ export default function App() {
               saveSheetsConfig(updatedCfg);
               showToast(
                 'success',
-                `Berhasil tarik ${pub.records.length} data dari Spreadsheet (${pub.actualSheetName || dataTab}) melalui mode baca langsung.`
+                pub.records.length === 0
+                  ? `Terhubung ke Spreadsheet (${pub.actualSheetName || dataTab}): database saat ini kosong (0 data).`
+                  : `Berhasil tarik ${pub.records.length} data dari Spreadsheet (${pub.actualSheetName || dataTab}) melalui mode baca langsung.`
               );
               return;
             }
@@ -667,7 +677,7 @@ export default function App() {
         const tryPublicCsvFallback = async (authReason?: string): Promise<boolean> => {
           const pub = await fetchPublicMualafAndUsersFallback(spreadsheetId, dataTab, userTab);
           if (!pub.reachable) return false;
-          setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users));
+          setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users, true));
           const updatedCfg: SheetsSyncConfig = {
             ...cfg,
             spreadsheetId,
@@ -679,8 +689,8 @@ export default function App() {
           saveSheetsConfig(updatedCfg);
           if (pub.records.length === 0) {
             showToast(
-              'error',
-              `Spreadsheet dapat diakses publik, tetapi 0 data mualaf terdeteksi di tab "${pub.actualSheetName || dataTab}". Periksa nama tab di Pengaturan Sheets atau masuk dengan akun Google agar semua tab dapat dipindai.`
+              'success',
+              `Sinkronisasi selesai: Tab "${pub.actualSheetName || dataTab}" saat ini kosong (0 data). Pembuatan sertifikat baru siap dimulai dengan nomor baru.`
             );
           } else {
             const suffix = authReason ? ` (${authReason})` : ' (Mode Baca Publik)';
@@ -749,7 +759,7 @@ export default function App() {
           }
         }
 
-        setDb((prev) => mergeSyncedSheetData(prev, enrichedRecords, userRes.users));
+        setDb((prev) => mergeSyncedSheetData(prev, enrichedRecords, userRes.users, true));
 
         const updatedCfg: SheetsSyncConfig = {
           ...cfg,
@@ -764,10 +774,9 @@ export default function App() {
         saveSheetsConfig(updatedCfg);
 
         if (enrichedRecords.length === 0) {
-          const tabsList = mualafRes.allSheetNames.join(', ');
           showToast(
-            'error',
-            `Terhubung ke "${meta.title}", tetapi 0 data mualaf terdeteksi (tab dipindai: ${tabsList || updatedCfg.dataSheetName}, baris mentah: ${mualafRes.rawRowCount}). Periksa nama tab dan judul kolom di Spreadsheet.`
+            'success',
+            `Terhubung ke "${meta.title}": tab "${updatedCfg.dataSheetName}" saat ini kosong (0 data). Pembuatan sertifikat baru akan menggunakan penomoran baru dan tetap terkunci.`
           );
         } else {
           const userInfo = userRes.exists
@@ -956,7 +965,7 @@ export default function App() {
     void fetchPublicMualafAndUsersFallback(spreadsheetId, dataTab, userTab)
       .then((pub) => {
         if (cancelled || !pub.reachable) return;
-        setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users));
+        setDb((prev) => mergeSyncedSheetData(prev, pub.records, pub.users, true));
         setSheetsConfig((prev) => {
           const next = { ...prev, lastSyncedAt: new Date().toISOString() };
           saveSheetsConfig(next);
@@ -1077,18 +1086,36 @@ export default function App() {
   const requestDeleteMualafRowsConfirmation = useCallback(
     (records: CertificateRecord[], overrideConfig?: SheetsSyncConfig) => {
       const cfg = overrideConfig ?? sheetsConfig;
-      if (!isSheetsConfigReady(cfg) || cfg.mode !== 'google_api' || records.length === 0) return;
+      if (!isSheetsConfigReady(cfg) || records.length === 0) return;
       const tabName = cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME;
       setPendingSheetsWrite({
         kind: 'delete_mualaf_rows',
         config: cfg,
         records,
-        title: `Hapus ${records.length} Baris Ganda di Sheet "${tabName}"?`,
-        description: `Tindakan ini akan menghapus permanen ${records.length} baris duplikat pada tab "${tabName}" di Google Sheets agar spreadsheet tetap bersih. Data utama yang dipertahankan tidak akan terhapus.`,
+        title:
+          records.length === 1
+            ? `Hapus 1 Baris di Sheet "${tabName}"?`
+            : `Hapus ${records.length} Baris di Sheet "${tabName}"?`,
+        description: `Tindakan ini akan menghapus permanen ${records.length} baris terpilih pada tab "${tabName}" di Google Sheets. Nomor registrasi data lainnya di database tidak akan berubah.`,
       });
     },
     [sheetsConfig]
   );
+
+  const wipeLocalDatabaseState = useCallback(() => {
+    clearUnsyncedVault();
+    clearDraftForm();
+    setEditingCertId(null);
+    setEditingRegNumber(null);
+    setHasUnsavedFormChanges(true);
+    setAttachments(EMPTY_ATTACHMENTS);
+    setDb((prev) => ({
+      ...prev,
+      lastGlobalCounter: 0,
+      regionals: prev.regionals.map((r) => ({ ...r, lastCounter: 0 })),
+      certificates: [],
+    }));
+  }, []);
 
   const handleConfirmSheetsWrite = async () => {
     if (!pendingSheetsWrite) return;
@@ -1102,14 +1129,28 @@ export default function App() {
     try {
       if (useAppsScript) {
         if (pendingSheetsWrite.kind === 'delete_mualaf_rows') {
+          const res = await deleteMualafRowsViaAppsScript({
+            webhookUrl: cfg.webhookUrl,
+            targetRecords: pendingSheetsWrite.records,
+            sheetName: cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME,
+          });
           showToast(
-            'error',
-            'Penghapusan baris otomatis hanya tersedia pada mode Google Sheets API.'
+            'success',
+            res.deletedCount > 0
+              ? `${res.deletedCount} baris berhasil dihapus dari sheet "${res.actualSheetName}". Nomor registrasi data lain tidak berubah.`
+              : `Tidak ditemukan baris cocok tersisa di sheet "${res.actualSheetName}".`
           );
-          setPendingSheetsWrite(null);
-          return;
-        }
-        if (pendingSheetsWrite.kind === 'append_mualaf') {
+        } else if (pendingSheetsWrite.kind === 'clear_mualaf_database') {
+          const res = await clearMualafDatabaseViaAppsScript({
+            webhookUrl: cfg.webhookUrl,
+            sheetName: cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME,
+          });
+          wipeLocalDatabaseState();
+          showToast(
+            'success',
+            `Database lokal & Google Spreadsheet ("${res.actualSheetName}") berhasil dikosongkan (${res.deletedCount} baris). Pembuatan sertifikat baru akan dimulai dengan nomor baru dan tetap terkunci.`
+          );
+        } else if (pendingSheetsWrite.kind === 'append_mualaf') {
           const res = await pushRowsToGoogleSheets(
             cfg.webhookUrl,
             pendingSheetsWrite.records,
@@ -1194,8 +1235,19 @@ export default function App() {
         showToast(
           'success',
           res.deletedCount > 0
-            ? `${res.deletedCount} baris ganda berhasil dihapus dari sheet "${res.actualSheetName}".`
-            : `Tidak ditemukan baris ganda tersisa di sheet "${res.actualSheetName}".`
+            ? `${res.deletedCount} baris berhasil dihapus dari sheet "${res.actualSheetName}". Nomor registrasi data lain tidak berubah.`
+            : `Tidak ditemukan baris cocok tersisa di sheet "${res.actualSheetName}".`
+        );
+      } else if (pendingSheetsWrite.kind === 'clear_mualaf_database') {
+        const res = await clearMualafSheetInGoogleApi({
+          accessToken: token,
+          spreadsheetId,
+          sheetName: cfg.dataSheetName || DEFAULT_DATA_SHEET_NAME,
+        });
+        wipeLocalDatabaseState();
+        showToast(
+          'success',
+          `Database lokal & Google Spreadsheet ("${res.actualSheetName}") berhasil dikosongkan (${res.deletedCount} baris). Pembuatan sertifikat baru akan dimulai dengan nomor baru dan tetap terkunci.`
         );
       } else if (pendingSheetsWrite.kind === 'seed_users') {
         const res = await seedUserSheetInGoogleApi({
@@ -1288,24 +1340,26 @@ export default function App() {
         const existing = db.certificates.find((c) => c.id === editingCertId);
         if (!existing) return null;
 
-        let nextRegNumber = existing.registrationNumber;
-        if (formData.isManualRegNumber) {
-          nextRegNumber = formData.manualRegNumber.trim();
-        } else if (existing.globalNumber !== null && existing.regionalNumber !== null) {
-          nextRegNumber = buildRegistrationNumber({
-            globalNumber: existing.globalNumber,
-            regionalCode: formData.regionalCode,
-            regionalNumber: existing.regionalNumber,
-            issueDate: formData.issueDate,
-          });
-        }
+        // Permanently preserve existing certificate registration number on normal edits
+        // unless the operator explicitly enabled manual registration number override.
+        const nextRegNumber =
+          formData.isManualRegNumber && formData.manualRegNumber.trim()
+            ? formData.manualRegNumber.trim()
+            : existing.registrationNumber;
+        const parsedEditCounters = parseRegNumberCounters(nextRegNumber);
 
         const updatedRecord: CertificateRecord = {
           ...formData,
           id: existing.id,
           registrationNumber: nextRegNumber,
-          globalNumber: existing.globalNumber,
-          regionalNumber: existing.regionalNumber,
+          globalNumber:
+            formData.isManualRegNumber && parsedEditCounters.globalNumber !== null
+              ? parsedEditCounters.globalNumber
+              : existing.globalNumber,
+          regionalNumber:
+            formData.isManualRegNumber && parsedEditCounters.regionalNumber !== null
+              ? parsedEditCounters.regionalNumber
+              : existing.regionalNumber,
           driveFolderId: existing.driveFolderId,
           driveFolderUrl: existing.driveFolderUrl,
           driveUploadedFiles: existing.driveUploadedFiles,
@@ -1341,17 +1395,28 @@ export default function App() {
         db.regionals.find((r) => r.code === effectiveRegionalCode) ?? db.regionals[0];
 
       const shouldIncrement = !formData.isManualRegNumber || formData.incrementCountersOnManual;
-      const nextGlobal = shouldIncrement ? db.lastGlobalCounter + 1 : null;
-      const nextRegional = shouldIncrement ? targetRegional.lastCounter + 1 : null;
+      const autoGlobal = db.lastGlobalCounter + 1;
+      const autoRegional = targetRegional.lastCounter + 1;
 
       const registrationNumber = formData.isManualRegNumber
         ? formData.manualRegNumber.trim()
         : buildRegistrationNumber({
-            globalNumber: db.lastGlobalCounter + 1,
+            globalNumber: autoGlobal,
             regionalCode: targetRegional.code,
-            regionalNumber: targetRegional.lastCounter + 1,
+            regionalNumber: autoRegional,
             issueDate: formData.issueDate,
           });
+
+      // Lock counters to at least the newly created certificate's number so when starting
+      // from an empty database (auto #1 or custom manual number), subsequent certificates
+      // always increment cleanly and never collide with or alter existing numbers.
+      const parsedNewCounters = parseRegNumberCounters(registrationNumber);
+      const recordGlobalNumber = formData.isManualRegNumber
+        ? parsedNewCounters.globalNumber ?? (shouldIncrement ? autoGlobal : null)
+        : autoGlobal;
+      const recordRegionalNumber = formData.isManualRegNumber
+        ? parsedNewCounters.regionalNumber ?? (shouldIncrement ? autoRegional : null)
+        : autoRegional;
 
       const newRecord: CertificateRecord = {
         ...formData,
@@ -1361,8 +1426,8 @@ export default function App() {
             ? crypto.randomUUID()
             : `mqc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         registrationNumber,
-        globalNumber: nextGlobal,
-        regionalNumber: nextRegional,
+        globalNumber: recordGlobalNumber,
+        regionalNumber: recordRegionalNumber,
         source: 'local',
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -1371,16 +1436,32 @@ export default function App() {
       // Immediately secure in persistent local unsynced vault so record can NEVER vanish before Sheets sync
       saveRecordToUnsyncedVault(newRecord);
 
-      setDb((prev) => ({
-        ...prev,
-        lastGlobalCounter: shouldIncrement ? prev.lastGlobalCounter + 1 : prev.lastGlobalCounter,
-        regionals: shouldIncrement
-          ? prev.regionals.map((r) =>
-              r.code === targetRegional.code ? { ...r, lastCounter: r.lastCounter + 1 } : r
-            )
-          : prev.regionals,
-        certificates: [newRecord, ...prev.certificates],
-      }));
+      setDb((prev) => {
+        const nextGlobalCounter =
+          typeof recordGlobalNumber === 'number'
+            ? Math.max(prev.lastGlobalCounter, recordGlobalNumber)
+            : shouldIncrement
+              ? prev.lastGlobalCounter + 1
+              : prev.lastGlobalCounter;
+
+        const nextRegionals = prev.regionals.map((r) => {
+          if (r.code !== targetRegional.code) return r;
+          const nextRegCounter =
+            typeof recordRegionalNumber === 'number'
+              ? Math.max(r.lastCounter, recordRegionalNumber)
+              : shouldIncrement
+                ? r.lastCounter + 1
+                : r.lastCounter;
+          return { ...r, lastCounter: nextRegCounter };
+        });
+
+        return {
+          ...prev,
+          lastGlobalCounter: nextGlobalCounter,
+          regionals: nextRegionals,
+          certificates: [newRecord, ...prev.certificates],
+        };
+      });
 
       clearDraftForm();
       setEditingCertId(newRecord.id);
@@ -1853,22 +1934,201 @@ export default function App() {
     triggerPrint();
   };
 
-  const handleDeleteCertificate = (id: string) => {
+  const handleDeleteCertificate = async (id: string, alsoDeleteInSheets = false) => {
+    if (!isPusat) {
+      showToast('error', 'Hanya Admin Pusat yang memiliki akses menghapus database.');
+      return;
+    }
+
     const target = db.certificates.find((c) => c.id === id);
-    if (target) {
+    if (!target) return;
+
+    const removeLocal = () => {
       removeRecordsFromUnsyncedVault([target]);
+      setDb((prev) => ({
+        ...prev,
+        certificates: prev.certificates.filter((c) => c.id !== id),
+      }));
+      if (editingCertId === id) {
+        handleResetForm();
+      }
+    };
+
+    if (!alsoDeleteInSheets || !isSheetsConfigReady(sheetsConfig)) {
+      removeLocal();
+      showToast(
+        'success',
+        `Data ${target.birthName} dihapus dari penyimpanan lokal. Nomor registrasi data lain tidak berubah.`
+      );
+      return;
     }
-    setDb((prev) => ({
-      ...prev,
-      certificates: prev.certificates.filter((c) => c.id !== id),
-    }));
-    if (editingCertId === id) {
-      handleResetForm();
+
+    const hasWebhook = Boolean(sheetsConfig.webhookUrl.trim());
+    const spreadsheetId = extractSpreadsheetId(sheetsConfig.spreadsheetId);
+    const useAppsScript =
+      (sheetsConfig.mode === 'apps_script' && hasWebhook) || (!spreadsheetId && hasWebhook);
+    const dataTab = sheetsConfig.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+
+    if (useAppsScript) {
+      setIsDeletingDatabase(true);
+      try {
+        const res = await deleteMualafRowsViaAppsScript({
+          webhookUrl: sheetsConfig.webhookUrl,
+          targetRecords: [target],
+          sheetName: dataTab,
+        });
+        removeLocal();
+        const updatedCfg: SheetsSyncConfig = {
+          ...sheetsConfig,
+          lastSyncedAt: new Date().toISOString(),
+        };
+        setSheetsConfig(updatedCfg);
+        saveSheetsConfig(updatedCfg);
+        showToast(
+          'success',
+          `Data ${target.birthName} berhasil dihapus dari database & Google Spreadsheet ("${res.actualSheetName}"). Nomor registrasi data lain tidak berubah.`
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Gagal menghapus baris di Google Spreadsheet.';
+        showToast('error', msg);
+      } finally {
+        setIsDeletingDatabase(false);
+      }
+      return;
     }
-    showToast('success', 'Data mualaf telah dihapus dari penyimpanan lokal.');
+
+    const token = getInMemoryDriveToken();
+    if (token && spreadsheetId) {
+      setIsDeletingDatabase(true);
+      try {
+        const res = await deleteMualafRowsFromGoogleApi({
+          accessToken: token,
+          spreadsheetId,
+          sheetName: dataTab,
+          targetRecords: [target],
+        });
+        removeLocal();
+        const updatedCfg: SheetsSyncConfig = {
+          ...sheetsConfig,
+          lastSyncedAt: new Date().toISOString(),
+        };
+        setSheetsConfig(updatedCfg);
+        saveSheetsConfig(updatedCfg);
+        showToast(
+          'success',
+          `Data ${target.birthName} berhasil dihapus dari database & Google Spreadsheet ("${res.actualSheetName}"). Nomor registrasi data lain tidak berubah.`
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Gagal menghapus baris di Google Spreadsheet.';
+        showToast('error', msg);
+      } finally {
+        setIsDeletingDatabase(false);
+      }
+      return;
+    }
+
+    // Google API mode without active OAuth token: remove locally & open Google sign-in confirmation modal for Sheets
+    removeLocal();
+    requestDeleteMualafRowsConfirmation([target]);
+  };
+
+  const handleClearDatabase = async (alsoClearSheets: boolean) => {
+    if (!isPusat) {
+      showToast('error', 'Hanya Admin Pusat yang memiliki akses mengosongkan database.');
+      return;
+    }
+
+    if (!alsoClearSheets || !isSheetsConfigReady(sheetsConfig)) {
+      wipeLocalDatabaseState();
+      showToast(
+        'success',
+        'Seluruh database lokal berhasil dikosongkan. Pembuatan sertifikat baru akan dimulai dengan nomor baru dan tetap terkunci.'
+      );
+      return;
+    }
+
+    const hasWebhook = Boolean(sheetsConfig.webhookUrl.trim());
+    const spreadsheetId = extractSpreadsheetId(sheetsConfig.spreadsheetId);
+    const useAppsScript =
+      (sheetsConfig.mode === 'apps_script' && hasWebhook) || (!spreadsheetId && hasWebhook);
+    const dataTab = sheetsConfig.dataSheetName || DEFAULT_DATA_SHEET_NAME;
+
+    if (useAppsScript) {
+      setIsDeletingDatabase(true);
+      try {
+        const res = await clearMualafDatabaseViaAppsScript({
+          webhookUrl: sheetsConfig.webhookUrl,
+          sheetName: dataTab,
+        });
+        wipeLocalDatabaseState();
+        const updatedCfg: SheetsSyncConfig = {
+          ...sheetsConfig,
+          lastSyncedAt: new Date().toISOString(),
+        };
+        setSheetsConfig(updatedCfg);
+        saveSheetsConfig(updatedCfg);
+        showToast(
+          'success',
+          `Database lokal & Google Spreadsheet ("${res.actualSheetName}") berhasil dikosongkan (${res.deletedCount} baris). Pembuatan sertifikat baru akan dimulai dengan nomor baru dan tetap terkunci.`
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Gagal mengosongkan Google Spreadsheet.';
+        showToast('error', msg);
+      } finally {
+        setIsDeletingDatabase(false);
+      }
+      return;
+    }
+
+    const token = getInMemoryDriveToken();
+    if (token && spreadsheetId) {
+      setIsDeletingDatabase(true);
+      try {
+        const res = await clearMualafSheetInGoogleApi({
+          accessToken: token,
+          spreadsheetId,
+          sheetName: dataTab,
+        });
+        wipeLocalDatabaseState();
+        const updatedCfg: SheetsSyncConfig = {
+          ...sheetsConfig,
+          lastSyncedAt: new Date().toISOString(),
+        };
+        setSheetsConfig(updatedCfg);
+        saveSheetsConfig(updatedCfg);
+        showToast(
+          'success',
+          `Database lokal & Google Spreadsheet ("${res.actualSheetName}") berhasil dikosongkan (${res.deletedCount} baris). Pembuatan sertifikat baru akan dimulai dengan nomor baru dan tetap terkunci.`
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Gagal mengosongkan Google Spreadsheet.';
+        showToast('error', msg);
+      } finally {
+        setIsDeletingDatabase(false);
+      }
+      return;
+    }
+
+    // Google API mode without active OAuth token: open explicit Google sign-in & confirmation modal
+    setPendingSheetsWrite({
+      kind: 'clear_mualaf_database',
+      config: sheetsConfig,
+      totalCount: db.certificates.length,
+      title: `Kosongkan Seluruh Database di Sheet "${dataTab}"?`,
+      description: `Masuk dengan akun Google lalu konfirmasi untuk mengosongkan seluruh baris data mualaf pada tab "${dataTab}" (baris header kolom tetap dipertahankan) dan mereset counter penomoran lokal.`,
+    });
   };
 
   const handleResolveDuplicates = (payload: DuplicateResolvePayload) => {
+    if (!isPusat) {
+      showToast('error', 'Hanya Admin Pusat yang memiliki akses menghapus data ganda.');
+      return;
+    }
+
     const deleteIdSet = new Set(payload.deleteIds);
     const updatedMap = new Map(payload.updatedRecords.map((r) => [r.id, r]));
     if (payload.deletedRecords.length > 0) {
@@ -1895,11 +2155,7 @@ export default function App() {
         : `Berhasil menghapus ${removedCount} data ganda dari Database Mualaf.`
     );
 
-    if (
-      payload.alsoDeleteInSheets &&
-      sheetsConfig.mode === 'google_api' &&
-      isSheetsConfigReady(sheetsConfig)
-    ) {
+    if (payload.alsoDeleteInSheets && isSheetsConfigReady(sheetsConfig)) {
       const sheetDuplicates = payload.deletedRecords.filter((r) => r.source === 'sheet');
       if (sheetDuplicates.length > 0) {
         requestDeleteMualafRowsConfirmation(sheetDuplicates);
@@ -2110,7 +2366,8 @@ export default function App() {
                   <span className="text-slate-600">Tab Sheet Tujuan:</span>
                   <span className="font-mono font-bold text-mqc-800">
                     {pendingSheetsWrite.kind === 'append_mualaf' ||
-                    pendingSheetsWrite.kind === 'delete_mualaf_rows'
+                    pendingSheetsWrite.kind === 'delete_mualaf_rows' ||
+                    pendingSheetsWrite.kind === 'clear_mualaf_database'
                       ? pendingSheetsWrite.config.dataSheetName || DEFAULT_DATA_SHEET_NAME
                       : pendingSheetsWrite.config.userSheetName || DEFAULT_USER_SHEET_NAME}
                   </span>
@@ -2123,10 +2380,18 @@ export default function App() {
                     </span>
                   </div>
                 )}
+                {pendingSheetsWrite.kind === 'clear_mualaf_database' && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-600">Data yang Dikosongkan:</span>
+                    <span className="font-mono font-bold text-rose-700">
+                      Seluruh baris data ({pendingSheetsWrite.totalCount} lokal + Sheets, header aman)
+                    </span>
+                  </div>
+                )}
                 {pendingSheetsWrite.kind === 'delete_mualaf_rows' && (
                   <>
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600">Jumlah Baris Ganda Dihapus:</span>
+                      <span className="text-slate-600">Jumlah Baris Dihapus:</span>
                       <span className="font-mono font-bold text-rose-700">
                         {pendingSheetsWrite.records.length} baris
                       </span>
@@ -2145,7 +2410,7 @@ export default function App() {
                       ))}
                       {pendingSheetsWrite.records.length > 8 && (
                         <div className="text-[11px] text-slate-500 italic">
-                          +{pendingSheetsWrite.records.length - 8} baris ganda lainnya
+                          +{pendingSheetsWrite.records.length - 8} baris lainnya
                         </div>
                       )}
                     </div>
@@ -2264,7 +2529,8 @@ export default function App() {
                 }
                 onClick={() => void handleConfirmSheetsWrite()}
                 className={`inline-flex items-center gap-2 px-5 py-2.5 min-h-[44px] text-xs font-semibold text-white rounded-xl transition-colors disabled:opacity-50 ${
-                  pendingSheetsWrite.kind === 'delete_mualaf_rows'
+                  pendingSheetsWrite.kind === 'delete_mualaf_rows' ||
+                  pendingSheetsWrite.kind === 'clear_mualaf_database'
                     ? 'bg-rose-700 hover:bg-rose-800'
                     : 'bg-mqc-600 hover:bg-mqc-700'
                 }`}
@@ -2275,12 +2541,16 @@ export default function App() {
                   <Table2 className="w-4 h-4" />
                 )}
                 {isWritingSheets
-                  ? pendingSheetsWrite.kind === 'delete_mualaf_rows'
-                    ? 'Menghapus...'
-                    : 'Menyimpan...'
-                  : pendingSheetsWrite.kind === 'delete_mualaf_rows'
-                    ? 'Konfirmasi & Hapus di Sheets'
-                    : 'Konfirmasi & Simpan ke Sheets'}
+                  ? pendingSheetsWrite.kind === 'clear_mualaf_database'
+                    ? 'Mengosongkan...'
+                    : pendingSheetsWrite.kind === 'delete_mualaf_rows'
+                      ? 'Menghapus...'
+                      : 'Menyimpan...'
+                  : pendingSheetsWrite.kind === 'clear_mualaf_database'
+                    ? 'Konfirmasi & Kosongkan Sheets'
+                    : pendingSheetsWrite.kind === 'delete_mualaf_rows'
+                      ? 'Konfirmasi & Hapus di Sheets'
+                      : 'Konfirmasi & Simpan ke Sheets'}
               </button>
             </div>
           </div>
@@ -2603,8 +2873,10 @@ export default function App() {
             certificates={db.certificates}
             regionals={db.regionals}
             sheetsConnected={sheetsConnected}
-            sheetsSupportsDelete={sheetsConnected && sheetsConfig.mode === 'google_api'}
+            sheetsSupportsDelete={sheetsConnected}
+            dataSheetName={sheetsConfig.dataSheetName || DEFAULT_DATA_SHEET_NAME}
             isSyncingSheets={isSyncingSheets}
+            isDeletingDatabase={isDeletingDatabase}
             isMatchingDriveLinks={isMatchingDriveLinks}
             onSyncSheetsNow={() => void handlePullFromSheets(undefined, false)}
             onAutoMatchDriveLinks={handleAutoMatchDriveLinks}
@@ -2613,6 +2885,7 @@ export default function App() {
             onDownloadCertificatePdf={handleDownloadCertificatePdf}
             onReprintCertificate={handleReprintCertificate}
             onDeleteCertificate={handleDeleteCertificate}
+            onClearDatabase={handleClearDatabase}
             onResolveDuplicates={handleResolveDuplicates}
             onExportJson={handleExportJson}
             onImportJson={handleImportJson}

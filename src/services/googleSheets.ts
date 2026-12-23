@@ -1287,11 +1287,23 @@ export async function appendMualafRowsToGoogleApi(params: {
   const previewRows = headerPreviewRes.values ?? [];
   const headerRowIdx = detectDataHeaderRowIndex(previewRows);
   const existingHeaders = previewRows[headerRowIdx] ?? [];
-  const existingDataRowCount = Math.max(0, (colARes.values?.length ?? 1) - (headerRowIdx + 1));
+  const colAValues = colARes.values ?? [];
+  let maxSeqInColA = 0;
+  for (let r = headerRowIdx + 1; r < colAValues.length; r += 1) {
+    const rawCell = String(colAValues[r]?.[0] ?? '').trim();
+    if (/^\d+$/.test(rawCell)) {
+      const n = Number(rawCell);
+      if (n > maxSeqInColA) maxSeqInColA = n;
+    }
+  }
+  const baseSeq =
+    maxSeqInColA > 0
+      ? maxSeqInColA
+      : Math.max(0, colAValues.length - (headerRowIdx + 1));
 
   const regionalMap = new Map(regionals.map((r) => [r.code, r.name]));
   const rowsToAppend = records.map((rec, idx) =>
-    buildRecordRowByHeaders(existingHeaders, rec, regionalMap, existingDataRowCount + idx + 1)
+    buildRecordRowByHeaders(existingHeaders, rec, regionalMap, baseSeq + idx + 1)
   );
 
   const appendRange = `'${actualSheetName}'!A${headerRowIdx + 1}:AZ`;
@@ -1452,6 +1464,46 @@ export async function deleteMualafRowsFromGoogleApi(params: {
   });
 
   return { deletedCount: sortedDesc.length, actualSheetName };
+}
+
+export async function clearMualafSheetInGoogleApi(params: {
+  accessToken: string;
+  spreadsheetId: string;
+  sheetName?: string;
+}): Promise<{ deletedCount: number; actualSheetName: string }> {
+  const { accessToken, spreadsheetId, sheetName = DEFAULT_DATA_SHEET_NAME } = params;
+
+  const meta = await inspectSpreadsheetMetadata(accessToken, spreadsheetId);
+  const actualSheetName = resolveBestSheetTab(meta.sheetNames, sheetName, 'data') || sheetName;
+
+  const readUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}/values/${encodeURIComponent(`'${actualSheetName}'!A1:AZ10000`)}`;
+  const readRes = await sheetsFetchJson<{ values?: string[][] }>(readUrl, accessToken);
+  const allRows = readRes.values ?? [];
+  if (allRows.length <= 1) {
+    return { deletedCount: 0, actualSheetName };
+  }
+
+  const headerRowIdx = detectDataHeaderRowIndex(allRows);
+  const dataStartRowOneBased = headerRowIdx + 2;
+  const deletedCount = Math.max(0, allRows.length - (headerRowIdx + 1));
+  if (deletedCount === 0) {
+    return { deletedCount: 0, actualSheetName };
+  }
+
+  const clearRange = `'${actualSheetName}'!A${dataStartRowOneBased}:AZ10000`;
+  const clearUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}/values/${encodeURIComponent(clearRange)}:clear`;
+
+  await sheetsFetchJson(clearUrl, accessToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+
+  return { deletedCount, actualSheetName };
 }
 
 export async function seedUserSheetInGoogleApi(params: {

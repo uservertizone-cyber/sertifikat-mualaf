@@ -288,7 +288,7 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
         onChange({
           ...formData,
           photoDataUrl: result,
-          photoPosition: formData.photoPosition === 'none' ? 'bottom-left' : formData.photoPosition,
+          photoPosition: 'bottom-left',
         });
       }
     };
@@ -1028,28 +1028,32 @@ export const GeneratorView: React.FC<GeneratorViewProps> = ({
                       className="w-10 h-12 object-cover rounded-lg border border-slate-300 shrink-0"
                     />
                   )}
-                  <div className="flex-1 grid grid-cols-3 gap-1.5">
+                  <div className="flex-1 grid grid-cols-2 gap-1.5">
                     {(
                       [
                         { value: 'none', label: 'Tanpa Foto' },
                         { value: 'bottom-left', label: 'Kiri Bawah' },
-                        { value: 'top-right', label: 'Kanan Atas' },
                       ] as { value: PhotoPosition; label: string }[]
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        disabled={opt.value !== 'none' && !formData.photoDataUrl}
-                        onClick={() => handleField('photoPosition', opt.value)}
-                        className={`px-2 py-2 min-h-[40px] text-xs font-medium rounded-xl border transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                          formData.photoPosition === opt.value
-                            ? 'bg-mqc-600 text-white border-mqc-600'
-                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+                    ).map((opt) => {
+                      const isSelected =
+                        formData.photoPosition === opt.value ||
+                        (opt.value === 'bottom-left' && formData.photoPosition === 'top-right');
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          disabled={opt.value !== 'none' && !formData.photoDataUrl}
+                          onClick={() => handleField('photoPosition', opt.value)}
+                          className={`px-2 py-2 min-h-[40px] text-xs font-medium rounded-xl border transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+                            isSelected
+                              ? 'bg-mqc-600 text-white border-mqc-600'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </div>

@@ -16,8 +16,8 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
   const ikrarParts = formatIkrarDateParts(data.ikrarDate, data.sundayWord);
   const lokasiIkrar = data.ikrarLocation.trim() || 'Yogyakarta, Indonesia';
   const hasUploadedPhoto = Boolean(data.photoDataUrl);
-  const showTopRightPhoto = hasUploadedPhoto && data.photoPosition === 'top-right';
-  const showBottomLeftPhoto = hasUploadedPhoto && data.photoPosition === 'bottom-left';
+  const showTopRightPhoto = false;
+  const showBottomLeftPhoto = hasUploadedPhoto && data.photoPosition !== 'none';
 
   const birthNameDisplay = data.birthName.trim() || '';
   const birthPlaceDisplay = data.birthPlace.trim() || '';
@@ -325,20 +325,18 @@ export const CertificatePreview: React.FC<CertificatePreviewProps> = ({
             {/* Block 5: Signatures + Clean Pas Foto Box + Materai */}
             <div className="mt-auto pt-[2.2mm] pb-[1.5mm] flex items-end gap-[3.5mm]">
               {/* Bottom-Left Clean Photo Box */}
-              {data.photoPosition !== 'top-right' && (
-                <div className="shrink-0 pb-[6.5mm]">
-                  <div className="w-[19mm] h-[24.5mm] border-[1.6px] border-stone-950 bg-white flex flex-col items-center justify-center overflow-hidden text-center">
-                    {showBottomLeftPhoto && (
-                      <img
-                        src={data.photoDataUrl}
-                        alt="Pas Foto Mualaf"
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                      />
-                    )}
-                  </div>
+              <div className="shrink-0 pb-[6.5mm]">
+                <div className="w-[19mm] h-[24.5mm] border-[1.6px] border-stone-950 bg-white flex flex-col items-center justify-center overflow-hidden text-center">
+                  {showBottomLeftPhoto && (
+                    <img
+                      src={data.photoDataUrl}
+                      alt="Pas Foto Mualaf"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  )}
                 </div>
-              )}
+              </div>
 
               {/* Signature Columns */}
               <div
